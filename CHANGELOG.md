@@ -7,18 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-12
+
+Comprehensive security hardening across P2P, chain/storage, RPC, miner, wallet, multisig CLI/GUI, pool client, and release CI (`SEC-02`–`SEC-34`), a major desktop GUI & pool analytics overhaul, official Flatpak packaging, Ubuntu 22.04 (`glibc <= 2.35`) Linux release compatibility, and a dedicated pool mining guide (no consensus changes).
+
 ### Added
-- **Flatpak Package (`packaging/flatpak/`, `.github/workflows/{release.yml,flatpak.yml}`):**
+- **Desktop GUI Overhaul & Pool Analytics (`gui/src/{views,pool_view,visualizer,inspector,ledger_ui,ui_kit,icons,main,snapshot}.rs`, `src/pool.rs`, #34):**
+  - Streamlined desktop navigation and visual hierarchy by removing card-in-card nesting, adding responsive zero-overlap toolbars, deterministic pixel-track ledger tables (`ledger_ui.rs`) with vertically centered clickable rows, mathematically centered 4×4-MSAA sidebar branding, and a two-pill node-status + Light/Dark theme footer.
+  - Unified the Portfolio **Spendable Balance** hero card with a level 4-metric strip (`Total Balance`, `Immature Rewards`, `Mempool / Locked`, `Active Coins`), split **Nodes & Peers** into focused sub-tabs (`Active Peers`, `Peer Book`, `Blocks & Mempool`, `Storage & Consensus`), and consolidated **Network Difficulty** and **Implied Network Hashrate (60-Block LWMA)** into a single dual-curve PoW chart.
+  - Added hardened `wss://`/`https://` pool REST overview telemetry (`fetch_pool_rest_overview_cancellable`), compacted **Pool Miner Control**, Pool vs. Network hashrate charts with PPLNS/batch payout progress, full-width Workers/Blocks/Payouts/Fleet tables, and explicit privacy opt-in (**Load Wallet Stats**) before querying wallet-derived payout addresses when idle or over plaintext `ws://`.
+- **Flatpak Package (`packaging/flatpak/`, `src/paths.rs`, `.github/workflows/{release.yml,flatpak.yml}`, #36):**
   - Added a `money.scruple.wallet` Flatpak manifest that builds `scruple-gui` and the `scruple` CLI offline from source on the Freedesktop 25.08 runtime, with a desktop file, AppStream metainfo, and icons.
   - Releases now attach an attested `Scruple-<tag>-x86_64.flatpak` bundle, and a path-filtered `Flatpak` workflow builds the package on pull requests that touch packaging or dependencies.
   - The sandbox grants display, GPU and network access only. Webcam QR scanning is opt-in (`flatpak override --user --device=all money.scruple.wallet`), and wallet data lives under `~/.var/app/money.scruple.wallet/data/scruple`.
   - Inside the Flatpak, the `scruple` CLI defaults `--data-dir` and `--wallet` to the desktop wallet's folders instead of `./data` and `./wallet.json`, which would not persist in the sandbox. Outside Flatpak the CLI defaults are unchanged, and the shared resolver now lives in `scruple::paths`.
   - Release bundles are built from scratch without CI's cache, after validating the desktop file and AppStream metadata, and both binaries are smoke-tested inside the sandbox before attestation. The SDK container image and `uv` are pinned.
+- **Pool Mining Guide (`docs/pool-mining.md`, `README.md`, #39):**
+  - Added a vendor-neutral CLI and GUI pool mining guide covering `scruple-pool-v1` setup, pool profiles, worker names, payout addresses, troubleshooting, trust boundaries, and a pool-operator checklist.
 
 ### Fixed
-- **Linux Release glibc Compatibility (`.github/workflows/release.yml`):**
+- **Linux Release glibc Compatibility (`.github/workflows/release.yml`, #35):**
   - Built Linux x86_64 release binaries (`.tar.gz`, `.deb`, `.AppImage`) inside an `ubuntu:22.04` (glibc 2.35) container instead of directly on `ubuntu-latest` (Ubuntu 26.04 / glibc 2.43), eliminating the `GLIBC_2.43` (`atan2f@GLIBC_2.43`) incompatibility on Debian 12/13, Ubuntu 22.04/24.04, and other stable distributions.
   - Added an automated `readelf` glibc `<= 2.35` ceiling gate and a Debian 12 (`debian:bookworm`) `ldd` + `--version` smoke test to `release.yml`.
+- **Pool TLS Handshake & GUI Table Layout (`src/pool.rs`, `gui/src/ledger_ui.rs`, #34):**
+  - Retried TLS handshakes cleanly across 250ms cancellable read slices so slow TLS connections do not abort prematurely, and fixed multi-flex column track freezes in ledger tables.
+
+### Security
+- **P2P, Chain & Storage Hardening (`src/p2p.rs`, `src/chain.rs`, `src/storage.rs`, #41, #42):**
+  - Hardened inbound `MSG_HELLO` against address spoofing and gossip poisoning by validating `inferred_feeler_addr` via feeler probes before gossip promotion, matching peers on canonical `remote_addr`, and prioritizing eviction of unproven (`!tried`) peers with per-`/16` IPv4 and per-`/32` IPv6 bucket caps (`SEC-02`, `SEC-20`).
+  - Separated untrusted `claimed_height` from PoW-verified `verified_height` during IBD with in-flight block timeout rotation and stall scoring (`SEC-03`), deferred low-work side-branch rollbacks/persistence with unsolicited `MSG_BLOCK` rate limiting and stale side-branch GC (`SEC-04`), and unified IPv6 `/64` inbound caps and ban bucketing (`SEC-07`).
+  - Added zero-decode `get_block_raw` serving with per-session `MSG_GET_BLOCK` rolling byte budgets and duplicate-hash throttling (`SEC-10`), excluded Dandelion++ stem transactions from mempool rebroadcast batches with randomized 10–30s embargo timers (`SEC-17`, `SEC-33`), prevented off-IP reflected ping nonces from disconnecting outbound peers (`SEC-19`), filtered non-globally-routable DNS seed IPs on Mainnet/Testnet (`SEC-21`), made DB initialization, seen-address sync, and reorg rollback fail-closed on missing/corrupt metadata or active block bodies (`SEC-16`, `SEC-29`), and caught signature-verification panics without poisoning chain mutexes (`SEC-30`).
+- **RPC Server, Miner Template Validation & Client Bounds (`src/rpc.rs`, #41, #42):**
+  - Fixed pre-auth UTF-8 slicing in `verify_auth`, added RAII connection-slot tracking (`RpcConnTracker` / `ConnSlotGuard`) with `MAX_CONCURRENT_RPC_CONNS_PER_IP = 16`, and bounded RPC client responses at `16 MiB` (`SEC-06`, `SEC-08`).
+  - Added `verify_block_template` before RandomX hashing in continuous mining (verifying height, `prev_hash`, coinbase structure/reward/payout address, and `merkle_root`), strict 32-byte hash hex validation, and RAII `WatcherCancelGuard` cleanup (`SEC-09`, `SEC-12`).
+- **Wallet, Multisig CLI/GUI, Pool Client & BYOE Hardening (`src/wallet.rs`, `src/main.rs`, `src/pool.rs`, `gui/src/{byoe,dialogs,fees,main,miner,multisig,pairing,views,wallet_store,webcam_qr}.rs`, #41, #42):**
+  - Added `scruple multisig show` and mandatory full transaction inspection + explicit `yes` confirmation (or `--yes`) before `multisig sign` and `multisig finalize --broadcast`, plus `PartialTx` file/signature bounds, extraneous signature pruning, and cached GUI verification summaries (`SEC-05`, `SEC-08`).
+  - Blocked silent creation of unencrypted wallets in `scruple mine` and added an explicit blank-passphrase acknowledgment and **Unencrypted** badge in the GUI (`SEC-11`), preserved CLI `send`/`bump-fee` locks on ambiguous RPC transport errors (`SEC-13`), wired height-aware wallet reconciliation and fallible monotonic HD rescans across CLI, RPC, and GUI (`SEC-14`, `SEC-16`), and validated SQIsign Level 1 `SigningKey` bytes and HD derivation consistency on wallet load (`SEC-15`).
+  - Hardened fee estimation and send confirmation (quiet-mempool fee anchoring, 100× cap, high-fee warning banner, full 4-character-grouped recipient address without implicit explorer links), added `--entropy-stdin` and Shannon/bigram BYOE entropy estimation, redacted `fmt::Debug` on `Wallet`/`KeyRecord`, warned on inline `--passphrase`/`--mnemonic` CLI args, bounded LAN pairing timeouts/thread joins, guarded webcam QR stride/odd widths, and hardened pool client logging sanitization, O(N) incremental chunked HTTP decoding, plaintext `ws://`/`http://` detection, and `job_id` caps (`SEC-18`, `SEC-22`–`SEC-25`, `SEC-27`, `SEC-28`, `SEC-31`, `SEC-32`, `SEC-34`).
+- **CI & Release Supply-Chain Hardening (`.github/workflows/{ci,flatpak,release}.yml`, `rust-toolchain.toml`, #42):**
+  - Pinned all third-party GitHub Actions to 40-character commit SHAs, pinned `ubuntu:22.04` and `debian:bookworm` Docker images by `@sha256:` digest, verified pinned `appimagetool` `1.9.1` and `rustup-init` `1.29.3` binaries via `sha256sum -c`, and pinned Rust `1.100.1` in `rust-toolchain.toml` (`SEC-26`).
 
 ## [0.0.6] - 2026-12-09
 
@@ -158,7 +185,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.6...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.7...HEAD
+[0.0.7]: https://github.com/scruple-money/scruple/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/scruple-money/scruple/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/scruple-money/scruple/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.4

@@ -47,6 +47,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.0.7" date="2026-12-12">
+      <description>
+        <p>Comprehensive P2P, chain, RPC, miner, wallet, multisig, pool, GUI, and CI security hardening, desktop UI and pool analytics overhaul, official Flatpak packaging, and Ubuntu 22.04 glibc compatibility.</p>
+      </description>
+    </release>
     <release version="0.0.6" date="2026-12-09">
       <description>
         <p>Pool mining, multi-rig LAN solo mining with persistent RPC tokens, P2P reconnect backoff and SQIsign mempool hardening.</p>
