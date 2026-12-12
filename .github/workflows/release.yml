@@ -23,6 +23,7 @@ jobs:
   build-linux:
     name: Build Linux x86_64 (.tar.gz, .deb, .AppImage)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -263,6 +264,7 @@ jobs:
   build-flatpak:
     name: Build Linux x86_64 (.flatpak)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     container:
       # Pinned by digest so every build uses the same SDK image. Update the tag and digest together.
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08@sha256:8847f8c477db83c5015a7e9215adcd130e269c2b8964683ffe1becd928ccff9f
@@ -337,6 +339,7 @@ jobs:
   build-macos:
     name: Build macOS ${{ matrix.arch }} (.dmg, .tar.gz)
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -399,17 +402,15 @@ jobs:
           cp target/release/scruple "${APP}/Contents/MacOS/scruple"
           chmod +x "${APP}/Contents/MacOS/scruple-gui" "${APP}/Contents/MacOS/scruple"
 
-          # Generate .icns app icon if librsvg is available
-          if brew install --quiet librsvg; then
-            ICONSET="staging/Scruple.iconset"
-            mkdir -p "${ICONSET}"
-            for sz in 16 32 128 256 512; do
-              rsvg-convert -w "${sz}" -h "${sz}" assets/scruple-icon.svg -o "${ICONSET}/icon_${sz}x${sz}.png"
-              sz2=$((sz * 2))
-              rsvg-convert -w "${sz2}" -h "${sz2}" assets/scruple-icon.svg -o "${ICONSET}/icon_${sz}x${sz}@2x.png"
-            done
-            iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/Scruple.icns"
-          fi
+          # Generate .icns app icon using built-in macOS sips + iconutil (zero Homebrew)
+          ICONSET="staging/Scruple.iconset"
+          mkdir -p "${ICONSET}"
+          for sz in 16 32 128 256 512; do
+            sips -z "${sz}" "${sz}" assets/scruple-icon-1024.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "${sz2}" "${sz2}" assets/scruple-icon-1024.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/Scruple.icns"
 
           cat > "${APP}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -474,6 +475,7 @@ jobs:
   build-windows:
     name: Build Windows x86_64 (.zip with .exe)
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
