@@ -104,6 +104,8 @@ Both `scruple node` and `scruple-gui` default to `--network mainnet` with discov
   --full-mem
 ```
 
+Add `--idle` to mine only with spare CPU. `--threads` (default: all logical CPUs) is the maximum; the number of active threads scales down smoothly (exponential moving averages) to zero as the worst enabled signal rises, and comes back as it falls. Signals: other-process CPU load (`--idle-max-load`, zero threads at 100%, all platforms, our own usage excluded), CPU pressure stall (`--idle-max-psi`, zero at 50%, Linux cgroups PSI, other cgroups only), and thermal state (Linux: package temperature on a log scale of headroom to TjMax plus kernel throttle time, `--idle-max-temp` sets TjMax; macOS: the system thermal pressure level; Windows: clock limit versus max). Switch a signal off with `--no-idle-load`, `--no-idle-psi` or `--no-idle-thermal`, for example to let the CPU manage its own heat. A signal a platform cannot read shows as `n/a` and is ignored.
+
 Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scruple-gui`):
 
 ```bash

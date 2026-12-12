@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Idle Mining Mode (`src/idle/`, `src/pow.rs`, `src/pool.rs`, `src/rpc.rs`, `src/main.rs`, `gui/src/{main.rs,miner.rs,views.rs}`):**
+  - Added `scruple mine --idle` (continuous solo and `--pool`) and a GUI checkbox: `--threads` becomes the maximum and the number of active workers scales down smoothly to zero as the worst enabled signal rises, then recovers as it falls. Workers run at low priority and the highest-numbered workers park first. No consensus changes.
+  - Signals, each smoothed with a time-based exponential moving average: other-process CPU load (`--idle-max-load`, default 100%, our own usage excluded; Linux, macOS, Windows), CPU pressure stall (`--idle-max-psi`, default 50%, per-cgroup PSI excluding the miner's own cgroup; Linux), and thermal state (Linux package temperature on a log scale of headroom to TjMax plus kernel throttle time, `--idle-max-temp` sets TjMax; macOS system thermal pressure level; Windows clock limit versus max).
+  - Added `--no-idle-load`, `--no-idle-psi` and `--no-idle-thermal` to drop a signal, for example to let the CPU manage its own heat. `--threads` now defaults to all logical CPUs.
+
 ## [0.0.7] - 2026-12-12
 
 Comprehensive security hardening across P2P, chain/storage, RPC, miner, wallet, multisig CLI/GUI, pool client, and release CI (`SEC-02`–`SEC-34`), a major desktop GUI & pool analytics overhaul, official Flatpak packaging, Ubuntu 22.04 (`glibc <= 2.35`) Linux release compatibility, and a dedicated pool mining guide (no consensus changes).
