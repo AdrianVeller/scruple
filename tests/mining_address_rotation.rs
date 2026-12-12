@@ -511,6 +511,7 @@ fn continuous_miner_with_payout_cancel_never_burns_address_and_rotates_on_found_
         max_blocks: None,
         poll_interval: Duration::from_millis(200),
         stats_interval: Duration::from_secs(60),
+        idle: None,
     };
     let cb_count = Arc::clone(&callbacks);
     let cancel_stats = run_continuous_miner_with_payout(&cfg_hard, stop, move |_h, _used| {
@@ -553,6 +554,7 @@ fn continuous_miner_with_payout_cancel_never_burns_address_and_rotates_on_found_
         max_blocks: Some(3),
         poll_interval: Duration::from_millis(200),
         stats_interval: Duration::from_secs(60),
+        idle: None,
     };
     let stats = run_continuous_miner_with_payout(
         &cfg_dev,
