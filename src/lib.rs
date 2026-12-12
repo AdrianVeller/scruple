@@ -1,6 +1,7 @@
 pub mod chain;
 pub mod codec;
 pub mod crypto;
+pub mod idle;
 pub mod multisig_qr;
 pub mod p2p;
 pub mod params;
