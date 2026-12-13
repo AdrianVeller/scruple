@@ -2603,6 +2603,7 @@ dependencies = [
  "chacha20poly1305",
  "clap",
  "hex",
+ "libc",
  "rand",
  "rand_chacha",
  "randomx-rs",
@@ -2616,6 +2617,7 @@ dependencies = [
  "sqisign-verify",
  "thiserror 2.0.21",
  "tungstenite",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

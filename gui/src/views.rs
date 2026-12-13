@@ -50,6 +50,39 @@ pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize)
     }
 }
 
+impl ScrupleApp {
+    pub(crate) fn render_idle_mining_controls(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.checkbox(
+            &mut self.miner_idle_only,
+            "Mine only with idle CPU (scale threads down as other apps get busy)",
+        );
+        if !self.miner_idle_only {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Zero threads at")
+                    .font(FontId::new(12.5, font_semibold()))
+                    .color(p.text_secondary),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.miner_idle_max_load, 1..=100)
+                    .integer()
+                    .suffix("% other CPU use"),
+            );
+        });
+        if !scruple::idle::idle_detection_supported() {
+            ui.label(
+                RichText::new(
+                    "Load detection is not available on this system; mining will not pause.",
+                )
+                .font(FontId::new(11.5, font_semibold()))
+                .color(p.text_secondary),
+            );
+        }
+    }
+}
+
 pub(crate) fn fmt_duration_compact(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
