@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -365,6 +365,58 @@ struct StoredDsProof {
     spent_utxos: Vec<Utxo>,
 }
 
+struct TipWatchState {
+    tip: Hash32,
+    closed: bool,
+}
+
+pub struct TipWatch {
+    state: Mutex<TipWatchState>,
+    changed: Condvar,
+}
+
+impl TipWatch {
+    fn new(tip: Hash32) -> Self {
+        Self {
+            state: Mutex::new(TipWatchState { tip, closed: false }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TipWatchState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, tip: Hash32) {
+        self.lock().tip = tip;
+        self.changed.notify_all();
+    }
+
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    pub fn wait_for_change(&self, known: &Hash32, timeout: Duration) -> Hash32 {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lock();
+        while st.tip == *known && !st.closed {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        st.tip
+    }
+}
+
 /// Complete single-node chain state backed by pure-Rust `redb` ACID storage:
 /// bounded RAM (no full-chain or full-UTXO copy in RAM), instant restarts (no replay from genesis),
 /// fast undo-log reorgs, optional block pruning, headers-first sync, and DoS-hardened mempool.
@@ -374,6 +426,7 @@ pub struct ChainState {
     prune_keep_blocks: Option<u64>,
     txindex: bool,
     tip_entry: BlockIndexEntry,
+    tip_watch: Arc<TipWatch>,
     best_header_entry: BlockIndexEntry,
     best_header_body_validated: bool,
     invalid_headers: HashSet<Hash32>,
@@ -516,6 +569,7 @@ impl ChainState {
         let tip_stored = store
             .get_header_entry(&meta.tip_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing tip header entry".into()))?;
+        let tip_watch = Arc::new(TipWatch::new(tip_stored.hash));
         let best_hdr_stored = store
             .get_header_entry(&meta.best_header_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
@@ -528,6 +582,7 @@ impl ChainState {
             prune_keep_blocks,
             txindex,
             tip_entry: tip_stored.into(),
+            tip_watch,
             best_header_entry: best_hdr_stored.into(),
             best_header_body_validated,
             invalid_headers,
@@ -602,6 +657,10 @@ impl ChainState {
 
     pub fn tip_hash(&self) -> Hash32 {
         self.tip_entry.hash
+    }
+
+    pub fn tip_watch(&self) -> Arc<TipWatch> {
+        Arc::clone(&self.tip_watch)
     }
 
     pub fn best_header_hash(&self) -> Hash32 {
@@ -3734,6 +3793,7 @@ impl ChainState {
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
+            self.tip_watch.publish(self.tip_entry.hash);
             for txid in confirmed_txids {
                 if self.newly_confirmed_txids.len() >= MAX_CONFIRMED_TXIDS_QUEUE {
                     let drop_count = MAX_CONFIRMED_TXIDS_QUEUE / 2;
