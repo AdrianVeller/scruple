@@ -1,0 +1,127 @@
+use std::fs;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use scruple::chain::ChainState;
+use scruple::p2p::NodeContext;
+use scruple::params::{Network, NetworkParams};
+use scruple::rpc::{call_rpc, start_rpc_with_addr};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("scruple_it_{tag}_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn devnet_ctx() -> Arc<NodeContext> {
+    let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+    NodeContext::new(chain, "127.0.0.1:0".into(), vec![])
+}
+
+fn percentile(sorted: &[Duration], p: f64) -> Duration {
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx]
+}
+
+fn process_cpu_ns_and_wakeups() -> (u64, u64) {
+    let mut ns = 0u64;
+    let mut wakeups = 0u64;
+    for entry in fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let path = entry.path();
+        if let Ok(s) = fs::read_to_string(path.join("schedstat")) {
+            if let Some(first) = s.split_whitespace().next() {
+                ns += first.parse::<u64>().unwrap_or(0);
+            }
+        }
+        if let Ok(s) = fs::read_to_string(path.join("status")) {
+            for line in s.lines() {
+                if let Some(v) = line.strip_prefix("voluntary_ctxt_switches:") {
+                    wakeups += v.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    (ns, wakeups)
+}
+
+#[test]
+#[ignore]
+fn bench_rpc_accept_loop() {
+    let dir = temp_dir("bench_accept");
+    let ctx = devnet_ctx();
+    let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+    let addr_str = addr.to_string();
+
+    for _ in 0..50 {
+        call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap();
+    }
+    let mut samples = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        let t = Instant::now();
+        call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap();
+        samples.push(t.elapsed());
+    }
+    samples.sort();
+    println!(
+        "BENCH info_roundtrip_fresh_conn n=1000 p50={:?} p95={:?} p99={:?} max={:?}",
+        percentile(&samples, 0.50),
+        percentile(&samples, 0.95),
+        percentile(&samples, 0.99),
+        samples.last().unwrap()
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let (cpu0, wake0) = process_cpu_ns_and_wakeups();
+    let idle_start = Instant::now();
+    thread::sleep(Duration::from_secs(10));
+    let idle = idle_start.elapsed();
+    let (cpu1, wake1) = process_cpu_ns_and_wakeups();
+    println!(
+        "BENCH idle_listener window={:?} cpu_ns={} wakeups={} wakeups_per_s={:.1}",
+        idle,
+        cpu1 - cpu0,
+        wake1 - wake0,
+        (wake1 - wake0) as f64 / idle.as_secs_f64()
+    );
+
+    ctx.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut stops = Vec::new();
+    for _ in 0..40 {
+        let d = temp_dir("bench_shutdown");
+        let c = devnet_ctx();
+        let (a, _) = start_rpc_with_addr(Arc::clone(&c), "127.0.0.1:0", &d).unwrap();
+        thread::sleep(Duration::from_millis(57));
+        let t = Instant::now();
+        c.shutdown();
+        let call = t.elapsed();
+        loop {
+            if TcpStream::connect(a).is_err() {
+                break;
+            }
+            if t.elapsed() > Duration::from_secs(5) {
+                panic!("listener did not stop");
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        println!("shutdown_call={call:?} to_refused={:?}", t.elapsed());
+        stops.push(t.elapsed());
+        let _ = fs::remove_dir_all(&d);
+    }
+    stops.sort();
+    println!(
+        "BENCH shutdown_to_refused n=40 p50={:?} p95={:?} max={:?}",
+        percentile(&stops, 0.50),
+        percentile(&stops, 0.95),
+        stops.last().unwrap()
+    );
+}

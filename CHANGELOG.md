@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **RPC accept loop wakes on a connection (`src/rpc.rs`, `src/p2p.rs`, `tests/rpc_latency.rs`):**
+  - The listener now blocks in `accept` instead of polling every 25 ms, and shutdown wakes it with one loopback connection. A fresh-connection `info` call drops from about 25 ms to under 0.2 ms at the median on loopback, the idle listener no longer wakes 40 times a second, and accepted streams set `TCP_NODELAY`. Limits, 503 replies and every response are unchanged. No consensus changes.
+
 ### Added
 - **Idle Mining Mode (`src/idle/`, `src/pow.rs`, `src/pool.rs`, `src/rpc.rs`, `src/main.rs`, `gui/src/{main.rs,miner.rs,views.rs}`):**
   - Added `scruple mine --idle` (continuous solo and `--pool`) and a GUI checkbox: `--threads` becomes the maximum and the number of active workers scales down smoothly to zero as the worst enabled signal rises, then recovers as it falls. Workers run at low priority and the highest-numbered workers park first. No consensus changes.

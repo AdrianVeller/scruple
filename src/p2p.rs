@@ -2079,6 +2079,7 @@ pub struct NodeContext {
     next_session_id: AtomicU64,
     dns_resolving: AtomicBool,
     shutdown: AtomicBool,
+    shutdown_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl NodeContext {
@@ -2216,6 +2217,7 @@ impl NodeContext {
             next_session_id: AtomicU64::new(1),
             dns_resolving: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            shutdown_hooks: Mutex::new(Vec::new()),
         })
     }
 
@@ -2405,9 +2407,23 @@ impl NodeContext {
                 eprintln!("[p2p] failed to persist peers.json on shutdown: {e}");
             }
         }
+        let hooks = std::mem::take(&mut *self.shutdown_hooks.lock().unwrap());
+        for hook in hooks {
+            hook();
+        }
         let mut st = self.state.lock().unwrap();
         for (_, sess) in st.sessions.drain() {
             let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub(crate) fn on_shutdown(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = self.shutdown_hooks.lock().unwrap();
+        if self.is_shutdown() {
+            drop(hooks);
+            hook();
+        } else {
+            hooks.push(Box::new(hook));
         }
     }
 

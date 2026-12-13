@@ -658,7 +658,6 @@ fn start_rpc_inner(
     };
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
     if !local_addr.ip().is_loopback() {
         eprintln!(
             "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep the RPC token/.cookie secret and firewall this port from untrusted networks!"
@@ -681,11 +680,17 @@ fn start_rpc_inner(
     let tracker_for_loop = Arc::clone(&conn_tracker);
     let mine_lock = Arc::new(std::sync::Mutex::new(()));
 
+    let wake_addr = loopback_wake_addr(local_addr);
+    ctx.on_shutdown(move || wake_accept_loop(wake_addr));
+
     thread::spawn(move || {
         while !ctx.is_shutdown() {
             match listener.accept() {
                 Ok((stream, peer)) => {
-                    let _ = stream.set_nonblocking(false);
+                    if ctx.is_shutdown() {
+                        break;
+                    }
+                    let _ = stream.set_nodelay(true);
                     let slot_guard = match tracker_for_loop.try_acquire(
                         peer.ip(),
                         MAX_CONCURRENT_RPC_CONNS,
@@ -724,9 +729,6 @@ fn start_rpc_inner(
                         eprintln!("[rpc] failed to spawn connection handler thread: {e}");
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
-                }
                 Err(_) => {
                     if ctx.is_shutdown() {
                         break;
@@ -738,6 +740,27 @@ fn start_rpc_inner(
     });
 
     Ok((local_addr, cookie, conn_tracker))
+}
+
+const ACCEPT_WAKE_ATTEMPTS: u32 = 5;
+const ACCEPT_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn loopback_wake_addr(mut bound: SocketAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() {
+        bound.set_ip(match bound {
+            SocketAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        });
+    }
+    bound
+}
+
+fn wake_accept_loop(addr: SocketAddr) {
+    for _ in 0..ACCEPT_WAKE_ATTEMPTS {
+        if TcpStream::connect_timeout(&addr, ACCEPT_WAKE_CONNECT_TIMEOUT).is_ok() {
+            return;
+        }
+    }
 }
 
 enum HttpParseError {
@@ -4071,6 +4094,121 @@ mod tests {
             "active_conns must return to 0 after all requests complete"
         );
 
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_loop_stops_promptly_on_shutdown_and_refuses_new_connections() {
+        for _ in 0..5 {
+            let dir = temp_dir("accept_shutdown");
+            let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+            let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+            let (addr, _cookie, _tracker) =
+                start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            let t = Instant::now();
+            ctx.shutdown();
+            loop {
+                if TcpStream::connect(addr).is_err() {
+                    break;
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(2),
+                    "listener still accepting {:?} after shutdown",
+                    t.elapsed()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn shutdown_registered_after_the_fact_still_wakes_the_listener() {
+        let dir = temp_dir("accept_late_hook");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        ctx.shutdown();
+        let (addr, _cookie, _tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "listener survived shutdown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burst_of_200_connections_from_one_ip_is_refused_beyond_the_global_limit() {
+        let dir = temp_dir("accept_burst");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie, tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC_CONNS {
+            held.push(TcpStream::connect(addr).unwrap());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracker.active_count() < MAX_CONCURRENT_RPC_CONNS && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+
+        let mut refused = 0usize;
+        for _ in 0..(200 - MAX_CONCURRENT_RPC_CONNS) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "resp={resp}"
+            );
+            assert!(
+                resp.contains("too many concurrent RPC connections"),
+                "resp={resp}"
+            );
+            refused += 1;
+        }
+        assert_eq!(refused, 200 - MAX_CONCURRENT_RPC_CONNS);
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tracker.active_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(tracker.active_count(), 0);
+
+        let info = call_rpc(
+            &addr.to_string(),
+            "info",
+            serde_json::json!({}),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(info["network"], "devnet");
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_address_maps_unspecified_binds_to_loopback() {
+        let dir = temp_dir("accept_wake_addr");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, _cookie, _tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+        let wake = loopback_wake_addr("0.0.0.0:18332".parse().unwrap());
+        assert_eq!(wake, "127.0.0.1:18332".parse::<SocketAddr>().unwrap());
+        let wake6 = loopback_wake_addr("[::]:18332".parse().unwrap());
+        assert_eq!(wake6, "[::1]:18332".parse::<SocketAddr>().unwrap());
+        assert_eq!(loopback_wake_addr(addr), addr);
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
