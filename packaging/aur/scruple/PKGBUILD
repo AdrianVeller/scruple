@@ -9,6 +9,7 @@ license=('MIT')
 depends=(
   'gcc-libs'
   'glibc'
+  'hicolor-icon-theme'  # icons installed under /usr/share/icons/hicolor
   'libglvnd'      # libGL / libEGL / libGLX (egui/glow renderer)
   'libxkbcommon'  # keyboard handling (winit)
   'wayland'
@@ -24,12 +25,7 @@ depends=(
 makedepends=(
   'rust'
   'cmake'
-  'pkgconf'
   'librsvg'       # rsvg-convert, renders the PNG icons
-  'mesa'          # OpenGL headers for glutin/glow
-  'wayland'
-  'libxkbcommon'
-  'libxcb'
 )
 conflicts=('scruple-bin')
 # randomx-rs and ring build C/C++ static libraries that fail to link when
