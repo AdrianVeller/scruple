@@ -731,6 +731,7 @@ fn start_rpc_inner(
                         eprintln!("[rpc] failed to spawn connection handler thread: {e}");
                     }
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     if ctx.is_shutdown() {
                         break;
