@@ -398,20 +398,24 @@ impl TipWatch {
     }
 
     pub fn wait_for_change(&self, known: &Hash32, timeout: Duration) -> Hash32 {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut st = self.lock();
         while st.tip == *known && !st.closed {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                break;
+            st = match deadline {
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if left.is_zero() {
+                        break;
+                    }
+                    self.changed
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.changed.wait(st).unwrap_or_else(|e| e.into_inner()),
             };
-            if left.is_zero() {
-                break;
-            }
-            st = self
-                .changed
-                .wait_timeout(st, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
         }
         st.tip
     }
@@ -4280,6 +4284,19 @@ mod tests {
     use super::*;
     use crate::params::Network;
     use crate::wallet::Wallet;
+
+    #[test]
+    fn tip_watch_wait_for_change_does_not_overflow_on_a_huge_timeout() {
+        let watch = Arc::new(TipWatch::new([1u8; 32]));
+        let waiter = {
+            let watch = Arc::clone(&watch);
+            thread::spawn(move || watch.wait_for_change(&[1u8; 32], Duration::MAX))
+        };
+        thread::sleep(Duration::from_millis(50));
+        watch.publish([2u8; 32]);
+        assert_eq!(waiter.join().unwrap(), [2u8; 32]);
+        assert_eq!(watch.wait_for_change(&[1u8; 32], Duration::MAX), [2u8; 32]);
+    }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
