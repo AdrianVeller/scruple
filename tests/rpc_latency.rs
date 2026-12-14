@@ -167,9 +167,9 @@ fn bench_wait_tip_latency_and_idle_waiters() {
     println!(
         "BENCH idle_waiters count=16 window={:?} cpu_ns={} wakeups={} wakeups_per_s={:.1}",
         window,
-        cpu1 - cpu0,
-        wake1 - wake0,
-        (wake1 - wake0) as f64 / window.as_secs_f64()
+        cpu1.saturating_sub(cpu0),
+        wake1.saturating_sub(wake0),
+        wake1.saturating_sub(wake0) as f64 / window.as_secs_f64()
     );
     ctx.shutdown();
     for w in waiters {
@@ -213,9 +213,9 @@ fn bench_rpc_accept_loop() {
     println!(
         "BENCH idle_listener window={:?} cpu_ns={} wakeups={} wakeups_per_s={:.1}",
         idle,
-        cpu1 - cpu0,
-        wake1 - wake0,
-        (wake1 - wake0) as f64 / idle.as_secs_f64()
+        cpu1.saturating_sub(cpu0),
+        wake1.saturating_sub(wake0),
+        wake1.saturating_sub(wake0) as f64 / idle.as_secs_f64()
     );
 
     ctx.shutdown();
