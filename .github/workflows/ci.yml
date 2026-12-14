@@ -90,8 +90,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run full workspace test suite in release mode
-        run: cargo test --release --workspace --locked
+      - name: Run workspace test suite in release mode (skip 2 GB FullMemory RandomX dataset test on CI)
+        run: cargo test --release --workspace --locked -- --skip full_memory_dataset_matches_light_mode_and_mines_parallel
 
       - name: Verify release binaries build cleanly
         run: cargo build --release --workspace --locked
@@ -128,7 +128,7 @@ jobs:
       - name: Run Clippy on macOS (deny all warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run library & GUI unit tests on macOS
+      - name: Run library & GUI unit tests on macOS (skip 2 GB FullMemory RandomX dataset test on CI)
         run: |
-          cargo test --release --lib --locked
+          cargo test --release --lib --locked -- --skip full_memory_dataset_matches_light_mode_and_mines_parallel
           cargo test --release -p scruple-gui --locked
