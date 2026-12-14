@@ -47,7 +47,9 @@ pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 /// Maximum concurrent RPC connections permitted from a single non-loopback IP address.
 pub const MAX_CONCURRENT_RPC_CONNS_PER_IP: usize = 16;
 pub const MAX_WAIT_TIP_TIMEOUT_MS: u64 = RPC_REQUEST_DEADLINE.as_millis() as u64;
+/// Maximum concurrent `wait_tip` waiters in total.
 pub const MAX_WAIT_TIP_WAITERS: usize = MAX_CONCURRENT_RPC_CONNS / 2;
+/// Maximum concurrent `wait_tip` waiters from a single non-loopback IP address (loopback is bounded only by `MAX_WAIT_TIP_WAITERS`).
 pub const MAX_WAIT_TIP_WAITERS_PER_IP: usize = MAX_CONCURRENT_RPC_CONNS_PER_IP / 2;
 /// Maximum HTTP response size accepted by the RPC client (`call_rpc` / `call_rpc_with_timeout`).
 pub const MAX_RPC_CLIENT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -865,6 +867,13 @@ fn write_conn_reject(stream: &mut TcpStream, reject: RpcConnReject) -> std::io::
     )
 }
 
+fn try_acquire_wait_tip_slot(
+    waiters: &Arc<RpcConnTracker>,
+    peer_ip: IpAddr,
+) -> Result<ConnSlotGuard, RpcConnReject> {
+    waiters.try_acquire(peer_ip, MAX_WAIT_TIP_WAITERS, MAX_WAIT_TIP_WAITERS_PER_IP)
+}
+
 fn handle_http(
     ctx: Arc<NodeContext>,
     mut stream: TcpStream,
@@ -910,7 +919,7 @@ fn handle_http(
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) if req.method == "wait_tip" => {
             let peer_ip = stream.peer_addr()?.ip();
-            match waiters.try_acquire(peer_ip, MAX_WAIT_TIP_WAITERS, MAX_WAIT_TIP_WAITERS_PER_IP) {
+            match try_acquire_wait_tip_slot(waiters, peer_ip) {
                 Ok(_waiter_slot) => dispatch_rpc(&ctx, req, mine_lock, deadline),
                 Err(reject) => return write_conn_reject(&mut stream, reject),
             }
@@ -4292,6 +4301,46 @@ mod tests {
         assert_eq!(loopback_wake_addr(addr), addr);
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_tip_waiters_are_capped_per_non_loopback_ip_but_not_on_loopback() {
+        let waiters = RpcConnTracker::new();
+        let lan: IpAddr = "192.168.1.60".parse().unwrap();
+        let lan_v6_mapped: IpAddr = "::ffff:192.168.1.60".parse().unwrap();
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let lan_slots: Vec<_> = (0..MAX_WAIT_TIP_WAITERS_PER_IP)
+            .map(|_| try_acquire_wait_tip_slot(&waiters, lan).expect("within per IP cap"))
+            .collect();
+        assert_eq!(MAX_WAIT_TIP_WAITERS_PER_IP, 8);
+        assert_eq!(waiters.ip_count(lan), 8);
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, lan).err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, lan_v6_mapped).err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        let other_slot = try_acquire_wait_tip_slot(&waiters, other).expect("other IP");
+
+        let loop_slots: Vec<_> = (0..MAX_WAIT_TIP_WAITERS - MAX_WAIT_TIP_WAITERS_PER_IP - 1)
+            .map(|_| try_acquire_wait_tip_slot(&waiters, loopback).expect("loopback"))
+            .collect();
+        assert_eq!(waiters.active_count(), MAX_WAIT_TIP_WAITERS);
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, loopback).err(),
+            Some(RpcConnReject::GlobalLimit)
+        );
+
+        drop(loop_slots);
+        drop(lan_slots);
+        assert_eq!(waiters.ip_count(lan), 0);
+        assert!(try_acquire_wait_tip_slot(&waiters, lan).is_ok());
+        drop(other_slot);
+        assert_eq!(waiters.active_count(), 0);
     }
 
     #[test]
