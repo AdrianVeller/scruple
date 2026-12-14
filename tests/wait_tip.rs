@@ -119,8 +119,8 @@ fn waiter_returns_info_fields_as_soon_as_a_block_connects() {
 
     let waiter = spawn_waiter(&node, tip0.clone(), 10_000);
     thread::sleep(Duration::from_millis(150));
-    let connected_at = Instant::now();
     node.connect(&blocks[..1], &mut pow);
+    let connected_at = Instant::now();
     let (result, _) = waiter.join().unwrap();
     let woke_after = connected_at.elapsed();
 
