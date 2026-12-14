@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Signals, each smoothed with a time-based exponential moving average: other-process CPU load (`--idle-max-load`, default 100%, our own usage excluded; Linux, macOS, Windows), CPU pressure stall (`--idle-max-psi`, default 50%, per-cgroup PSI excluding the miner's own cgroup; Linux), and thermal state (Linux package temperature on a log scale of headroom to TjMax plus kernel throttle time, `--idle-max-temp` sets TjMax; macOS system thermal pressure level; Windows clock limit versus max).
   - Added `--no-idle-load`, `--no-idle-psi` and `--no-idle-thermal` to drop a signal, for example to let the CPU manage its own heat. `--threads` now defaults to all logical CPUs.
 
+### Fixed
+- **Header Sync Stall and Unbounded Session Threads (`src/p2p.rs`):**
+  - Header batches delivered by several peers at once no longer repeat RandomX verification. Headers whose PoW already passed (a bounded cache keyed by seed and block hash) or that another session has since committed are skipped. Failures are never cached, and consensus rules are unchanged.
+  - A dropped session now keeps its outbound slot until its reader thread exits, and live inbound readers are capped at `max_inbound + 16`, so connection churn can no longer pile up blocked threads and sockets. A failed session, dial or probe thread spawn is logged and cleaned up instead of panicking.
+
 ## [0.0.7] - 2026-12-12
 
 Comprehensive security hardening across P2P, chain/storage, RPC, miner, wallet, multisig CLI/GUI, pool client, and release CI (`SEC-02`–`SEC-34`), a major desktop GUI & pool analytics overhaul, official Flatpak packaging, Ubuntu 22.04 (`glibc <= 2.35`) Linux release compatibility, and a dedicated pool mining guide (no consensus changes).
