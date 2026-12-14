@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Header Sync Stall and Unbounded Session Threads (`src/p2p.rs`):**
   - Header batches delivered by several peers at once no longer repeat RandomX verification. Headers whose PoW already passed (a bounded cache keyed by seed and block hash) or that another session has since committed are skipped. Failures are never cached, and consensus rules are unchanged.
-  - A dropped session now keeps its outbound slot until its reader thread exits, and live inbound readers are capped at `max_inbound + 16`, so connection churn can no longer pile up blocked threads and sockets. A failed thread spawn drops the session instead of panicking.
+  - A dropped session now keeps its outbound slot until its reader thread exits, and live inbound readers are capped at `max_inbound + 16`, so connection churn can no longer pile up blocked threads and sockets. A failed session, dial or probe thread spawn is logged and cleaned up instead of panicking.
 - **Linux Release glibc Compatibility (`.github/workflows/release.yml`):**
   - Built Linux x86_64 release binaries (`.tar.gz`, `.deb`, `.AppImage`) inside an `ubuntu:22.04` (glibc 2.35) container instead of directly on `ubuntu-latest` (Ubuntu 26.04 / glibc 2.43), eliminating the `GLIBC_2.43` (`atan2f@GLIBC_2.43`) incompatibility on Debian 12/13, Ubuntu 22.04/24.04, and other stable distributions.
   - Added an automated `readelf` glibc `<= 2.35` ceiling gate and a Debian 12 (`debian:bookworm`) `ldd` + `--version` smoke test to `release.yml`.

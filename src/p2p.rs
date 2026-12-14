@@ -2643,7 +2643,7 @@ impl NodeContext {
                 break;
             }
             let mut pow = self.p2p_pow.lock().unwrap();
-            // Brief `chain` read (released before any hashing), only when something is uncached.
+            // Brief `chain` read (released before any hashing), only for uncached headers.
             // Stored headers already passed PoW; phase 3 skips them and re-checks invalidations.
             let committed: HashSet<Hash32> = if chunk.iter().all(|item| pow.is_verified(item)) {
                 HashSet::new()
@@ -2651,6 +2651,7 @@ impl NodeContext {
                 let chain = self.chain.lock().unwrap();
                 chunk
                     .iter()
+                    .filter(|item| !pow.is_verified(item))
                     .map(|item| item.entry.hash)
                     .filter(|hash| chain.has_header(hash))
                     .collect()
@@ -3436,7 +3437,8 @@ impl NodeContext {
         }
 
         let ctx = Arc::clone(self);
-        thread::spawn(move || {
+        let dial_addr = addr.clone();
+        let spawned = thread::Builder::new().spawn(move || {
             let outcome = connect_outbound(Arc::clone(&ctx), &addr);
             let mut st = ctx.state.lock().unwrap();
             st.connecting_addrs.remove(&addr);
@@ -3451,6 +3453,15 @@ impl NodeContext {
                 DialOutcome::SkippedPolicy => {}
             }
         });
+        // A panic here would kill the maintenance thread. Free the address so it can be retried.
+        if let Err(e) = spawned {
+            eprintln!("[p2p] failed to start dial thread: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .connecting_addrs
+                .remove(&dial_addr);
+        }
     }
 
     /// Verify whether an inbound peer's inferred `remote_ip:listen_port` actually accepts inbound
@@ -3492,7 +3503,8 @@ impl NodeContext {
         }
 
         let ctx = Arc::clone(self);
-        thread::spawn(move || {
+        let probe_addr = candidate_str.clone();
+        let spawned = thread::Builder::new().spawn(move || {
             let reachable = probe_peer_reachability(&ctx, candidate);
             let next_probe = {
                 let mut st = ctx.state.lock().unwrap();
@@ -3535,6 +3547,11 @@ impl NodeContext {
                 ctx.spawn_feeler_probe(next_sid, next_cand);
             }
         });
+        // A panic here would kill the calling session reader. Free the probe slot instead.
+        if let Err(e) = spawned {
+            eprintln!("[p2p] failed to start feeler probe thread: {e}");
+            self.state.lock().unwrap().probing_addrs.remove(&probe_addr);
+        }
     }
 }
 
@@ -9866,5 +9883,76 @@ mod tests {
         });
         assert!(dial().0.is_ok());
         ctx.shutdown();
+    }
+
+    #[test]
+    fn draining_inbound_readers_count_toward_per_ip_limit() {
+        // (filled bucket, another address in that bucket, address in a different bucket)
+        let cases = [
+            ("203.0.113.44", "203.0.113.44", "203.0.113.45"),
+            ("2001:db8:1:2::1", "2001:db8:1:2::ffff", "2001:db8:1:3::1"),
+        ];
+        for (ip, same_bucket, other_bucket) in cases {
+            let [ip, same_bucket, other_bucket]: [IpAddr; 3] =
+                [ip, same_bucket, other_bucket].map(|a| a.parse().unwrap());
+            let ctx = devnet_ctx(None);
+            let mut st = ctx.state.lock().unwrap();
+
+            // Outbound readers never use up inbound per-IP slots.
+            st.session_readers
+                .insert(100, (PeerDirection::Outbound, ip));
+            // Readers with no `sessions` entry: the session was dropped, the thread still runs.
+            for id in 1..=MAX_INBOUND_PER_IP as u64 {
+                assert!(st.can_accept_inbound(same_bucket), "reader {id} for {ip}");
+                st.session_readers.insert(id, (PeerDirection::Inbound, ip));
+            }
+            assert_eq!(st.inbound_count(), 0);
+            assert!(!st.inbound_per_ip_ok(same_bucket));
+            assert!(!st.can_accept_inbound(same_bucket));
+            assert!(st.can_accept_inbound(other_bucket));
+
+            // One reader exiting frees exactly one slot.
+            st.session_readers.remove(&1);
+            assert!(st.can_accept_inbound(same_bucket));
+        }
+    }
+
+    #[test]
+    fn partly_cached_chunk_hashes_only_new_headers_and_refreshes_cached_ones() {
+        let headers = mined_devnet_headers(3);
+        let ctx = devnet_ctx(None);
+        let prepared = {
+            let chain = ctx.chain.lock().unwrap();
+            chain.prepare_headers_batch(&headers).prepared
+        };
+        let mut pow = ctx.p2p_pow.lock().unwrap();
+        let worker = {
+            let (ctx, headers) = (Arc::clone(&ctx), headers.clone());
+            thread::spawn(move || ctx.add_headers_batch_validated(&headers))
+        };
+        wait_until("phase 1", || {
+            ctx.header_batches_prepared.load(Ordering::SeqCst) == 1
+        });
+        // The first header is now both cached and committed, and the other two are neither.
+        assert!(pow.verify_prepared(&prepared[0]).unwrap());
+        let first_key = (prepared[0].seed, prepared[0].entry.hash);
+        let first_use = pow.verified.last_use[&first_key];
+        ctx.chain
+            .lock()
+            .unwrap()
+            .commit_headers_batch(vec![prepared[0].clone()])
+            .unwrap();
+        pow.computed.clear();
+        drop(pow);
+
+        let (inserted, _, _, err) = worker.join().unwrap();
+        assert!(err.is_none());
+        assert_eq!(inserted, 2);
+        let pow = ctx.p2p_pow.lock().unwrap();
+        assert_eq!(
+            pow.computed,
+            vec![headers[1].block_hash(), headers[2].block_hash()]
+        );
+        assert!(pow.verified.last_use[&first_key] > first_use);
     }
 }
