@@ -3797,7 +3797,6 @@ impl ChainState {
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
-            self.tip_watch.publish(self.tip_entry.hash);
             for txid in confirmed_txids {
                 if self.newly_confirmed_txids.len() >= MAX_CONFIRMED_TXIDS_QUEUE {
                     let drop_count = MAX_CONFIRMED_TXIDS_QUEUE / 2;
@@ -3818,6 +3817,7 @@ impl ChainState {
                     self.reorg_requeued_txs.push(tx);
                 }
             }
+            self.tip_watch.publish(self.tip_entry.hash);
         }
 
         Ok((height, became_tip))
