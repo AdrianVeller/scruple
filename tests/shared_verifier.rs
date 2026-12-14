@@ -63,10 +63,10 @@ fn sixteen_threads_match_the_engine_and_share_one_cache() {
             thread::spawn(move || {
                 barrier.wait();
                 for round in 0..2 {
-                    for (i, n) in nonces.iter().enumerate() {
-                        let i = (i + t + round) % nonces.len();
+                    for k in 0..nonces.len() {
+                        let i = (k + t + round) % nonces.len();
                         let got = verifier.hash_header(s, &header(nonces[i])).unwrap();
-                        assert_eq!(got, expected[i], "thread {t} nonce {n}");
+                        assert_eq!(got, expected[i], "thread {t} nonce {}", nonces[i]);
                     }
                 }
             })
