@@ -73,13 +73,14 @@ rejects pushes that are missing it or that disagree with the `PKGBUILD`.
 # 1. Regenerate metadata after any PKGBUILD change
 makepkg --printsrcinfo > .SRCINFO
 
-# 2. Push PKGBUILD, .SRCINFO and the local packaging files to the AUR repo
-git clone ssh://aur@aur.archlinux.org/scruple.git
-cp PKGBUILD .SRCINFO money.scruple.wallet.desktop money.scruple.wallet.metainfo.xml scruple/
-cd scruple
-git add PKGBUILD .SRCINFO money.scruple.wallet.desktop money.scruple.wallet.metainfo.xml
-git commit -m "scruple <pkgver>-<pkgrel>"
-git push
+# 2. Push PKGBUILD and .SRCINFO to the AUR repo. Clone into a temp dir so the
+#    nested working copy does not pollute this tree.
+tmp="$(mktemp -d /tmp/aur-scruple.XXXXXX)"
+git clone ssh://aur@aur.archlinux.org/scruple.git "$tmp/scruple"
+cp PKGBUILD .SRCINFO "$tmp/scruple/"
+git -C "$tmp/scruple" add PKGBUILD .SRCINFO
+git -C "$tmp/scruple" commit -m "scruple <pkgver>-<pkgrel>"
+git -C "$tmp/scruple" push
 ```
 
 Requires an AUR account with an SSH key registered. For a new release, bump
