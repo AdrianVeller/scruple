@@ -22,7 +22,7 @@ Before tagging a release:
 
 1. **Consensus & Spec Audit:** Confirm [`SPEC.md`](../SPEC.md), `src/params.rs`, and genesis hashes match the intended release. Verify no unintended consensus changes were introduced.
 2. **Version Bump:** Update `version` in `Cargo.toml` and `gui/Cargo.toml`, and update `Cargo.lock` (`cargo check --workspace`).
-3. **Changelog:** Move items from `[Unreleased]` in [`CHANGELOG.md`](../CHANGELOG.md) into a dated version section and update comparison links. Add a matching `<release>` entry to [`packaging/flatpak/money.scruple.wallet.metainfo.xml`](../packaging/flatpak/money.scruple.wallet.metainfo.xml), which Linux software centres show as the changelog.
+3. **Changelog:** Move items from `[Unreleased]` in [`CHANGELOG.md`](../CHANGELOG.md) into a dated version section and update comparison links. Add a matching `<release>` entry to [`packaging/flatpak/money.scruple.wallet.metainfo.xml`](../packaging/flatpak/money.scruple.wallet.metainfo.xml), which Linux software centres show as the changelog, and which also becomes the release notes on [Orchard](../packaging/orchard/README.md) when the release is published.
 4. **Full Verification:**
    ```bash
    cargo fmt --all -- --check

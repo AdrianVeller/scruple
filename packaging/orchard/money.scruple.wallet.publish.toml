@@ -1,0 +1,32 @@
+# Orchard publish manifest for the Scruple Flatpak (see packaging/orchard/README.md).
+#
+# release.yml pushes the image built from the Flatpak to ghcr.io on every
+# release tag, and orchard.yml signs the Orchard listing and release once the
+# GitHub release is published. The version and notes are filled in by CI.
+
+[app]
+id = "money.scruple.wallet"
+name = "Scruple"
+summary = "Post-quantum cryptocurrency wallet, node and miner"
+description-file = "description.md"
+icon = "https://raw.githubusercontent.com/scruple-money/scruple/master/assets/scruple-icon-1024.png"
+categories = ["Utilities", "Network"]
+license = "MIT"
+repository = "https://github.com/scruple-money/scruple"
+homepage = "https://scruple.money"
+
+[release]
+# Set from the tag through ORCHARD_PUBLISH_VERSION.
+version = "0.0.0"
+channel = "stable"
+arch = "linux-x86_64"
+platforms = ["linux-x86_64"]
+# Replaced from the matching <release> in money.scruple.wallet.metainfo.xml.
+notes = "See the release notes on GitHub."
+
+[artifact]
+# Assembled from the Flatpak build by assemble-tree.sh.
+tree = "tree"
+
+[publish]
+relays = ["wss://relay.orchard.rocks", "wss://relay.primal.net", "wss://nos.lol"]

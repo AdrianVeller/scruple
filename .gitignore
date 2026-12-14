@@ -40,3 +40,8 @@ Thumbs.db
 build-dir/
 repo/
 packaging/flatpak/cargo-sources.json
+
+# Orchard publishing (packaging/orchard/README.md)
+packaging/orchard/tree/
+orchard-dist/
+orchard-tree-*.tgz
