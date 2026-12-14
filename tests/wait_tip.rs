@@ -91,16 +91,21 @@ fn spawn_waiter(
     tip: String,
     timeout_ms: u64,
 ) -> thread::JoinHandle<(Result<serde_json::Value, String>, Duration)> {
+    spawn_waiter_with_params(
+        node,
+        serde_json::json!({ "tip_hash": tip, "timeout_ms": timeout_ms }),
+    )
+}
+
+fn spawn_waiter_with_params(
+    node: &Node,
+    params: serde_json::Value,
+) -> thread::JoinHandle<(Result<serde_json::Value, String>, Duration)> {
     let addr = node.addr.clone();
     let cookie = node.cookie.clone();
     thread::spawn(move || {
         let t = Instant::now();
-        let r = call_rpc(
-            &addr,
-            "wait_tip",
-            serde_json::json!({ "tip_hash": tip, "timeout_ms": timeout_ms }),
-            Some(&cookie),
-        );
+        let r = call_rpc(&addr, "wait_tip", params, Some(&cookie));
         (r, t.elapsed())
     })
 }
@@ -189,6 +194,55 @@ fn oversized_timeout_is_clamped_to_the_request_deadline_and_says_so() {
     let applied = value["timeout_ms_applied"].as_u64().unwrap();
     assert!(applied <= MAX_WAIT_TIP_TIMEOUT_MS);
     assert!(applied > MAX_WAIT_TIP_TIMEOUT_MS - 2_000);
+}
+
+#[test]
+fn timeout_clamped_is_true_only_when_the_request_asked_for_more_than_the_cap() {
+    let mut pow = RandomXEngine::new();
+    let node = Node::start("wt_clamp_flag");
+    let blocks = mine_blocks(&[], [0x14; 32], 1, &mut pow);
+    let tip0 = node.tip_hex();
+    let cases = [
+        ("omitted", serde_json::json!({ "tip_hash": tip0 }), false),
+        (
+            "null",
+            serde_json::json!({ "tip_hash": tip0, "timeout_ms": null }),
+            false,
+        ),
+        (
+            "at the cap",
+            serde_json::json!({ "tip_hash": tip0, "timeout_ms": MAX_WAIT_TIP_TIMEOUT_MS }),
+            false,
+        ),
+        (
+            "one over the cap",
+            serde_json::json!({ "tip_hash": tip0, "timeout_ms": MAX_WAIT_TIP_TIMEOUT_MS + 1 }),
+            true,
+        ),
+    ];
+    let waiters: Vec<_> = cases
+        .iter()
+        .map(|(name, params, clamped)| {
+            (
+                *name,
+                *clamped,
+                spawn_waiter_with_params(&node, params.clone()),
+            )
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    node.connect(&blocks, &mut pow);
+    for (name, clamped, waiter) in waiters {
+        let value = waiter.join().unwrap().0.unwrap();
+        assert_eq!(value["changed"], true, "{name}");
+        assert_eq!(value["timeout_clamped"], clamped, "{name}: {value}");
+        let applied = value["timeout_ms_applied"].as_u64().unwrap();
+        assert!(applied <= MAX_WAIT_TIP_TIMEOUT_MS, "{name}: {applied}");
+        assert!(
+            applied > MAX_WAIT_TIP_TIMEOUT_MS - 2_000,
+            "{name}: {applied}"
+        );
+    }
 }
 
 #[test]

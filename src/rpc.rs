@@ -1522,8 +1522,14 @@ fn chain_info(ctx: &Arc<NodeContext>) -> ChainInfo {
     }
 }
 
-fn clamp_wait_tip_timeout_ms(requested_ms: u64, request_remaining_ms: u64) -> u64 {
-    requested_ms.min(MAX_WAIT_TIP_TIMEOUT_MS.min(request_remaining_ms))
+fn clamp_wait_tip_timeout_ms(requested_ms: Option<u64>, request_remaining_ms: u64) -> u64 {
+    requested_ms
+        .unwrap_or(MAX_WAIT_TIP_TIMEOUT_MS)
+        .min(MAX_WAIT_TIP_TIMEOUT_MS.min(request_remaining_ms))
+}
+
+fn wait_tip_timeout_clamped(requested_ms: Option<u64>) -> bool {
+    requested_ms.is_some_and(|ms| ms > MAX_WAIT_TIP_TIMEOUT_MS)
 }
 
 fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instant) -> RpcResponse {
@@ -1535,9 +1541,9 @@ fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instan
         None => return err_resp("missing 'tip_hash' (64-char hex of the tip you already have)"),
     };
     let requested_ms = match params.get("timeout_ms") {
-        None | Some(serde_json::Value::Null) => MAX_WAIT_TIP_TIMEOUT_MS,
+        None | Some(serde_json::Value::Null) => None,
         Some(v) => match v.as_u64() {
-            Some(n) => n,
+            Some(n) => Some(n),
             None => return err_resp("'timeout_ms' must be a non-negative integer"),
         },
     };
@@ -1563,7 +1569,10 @@ fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instan
     if let Some(obj) = value.as_object_mut() {
         obj.insert("changed".into(), changed.into());
         obj.insert("timeout_ms_applied".into(), applied_ms.into());
-        obj.insert("timeout_clamped".into(), (requested_ms > applied_ms).into());
+        obj.insert(
+            "timeout_clamped".into(),
+            wait_tip_timeout_clamped(requested_ms).into(),
+        );
         obj.insert(
             "waited_ms".into(),
             (started.elapsed().as_millis() as u64).into(),
