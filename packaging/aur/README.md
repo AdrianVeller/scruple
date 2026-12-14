@@ -48,13 +48,16 @@ updpkgsums
 |---|---|
 | `/usr/bin/scruple` | `target/release/scruple` |
 | `/usr/bin/scruple-gui` | `target/release/scruple-gui` |
-| `/usr/share/applications/money.scruple.wallet.desktop` | local `money.scruple.wallet.desktop` |
-| `/usr/share/metainfo/money.scruple.wallet.metainfo.xml` | local `money.scruple.wallet.metainfo.xml` |
+| `/usr/share/applications/money.scruple.wallet.desktop` | `packaging/flatpak/` in the release tarball |
+| `/usr/share/metainfo/money.scruple.wallet.metainfo.xml` | `packaging/flatpak/` in the release tarball (CLI hint patched in `prepare()`) |
 | `/usr/share/icons/hicolor/*/apps/money.scruple.wallet.*` | rendered from `assets/scruple-icon.svg` |
 
-The `.desktop` and `.metainfo.xml` files are committed next to the `PKGBUILD`
-(a copy of `packaging/flatpak/`), because that directory was added after the
-`v0.0.6` release and is not part of the release tarball.
+The `.desktop` and `.metainfo.xml` files are taken from the `packaging/flatpak/`
+directory shipped in the `v0.0.7` release tarball, so they track upstream
+instead of drifting from a vendored copy. The only change is the
+Flatpak-specific `flatpak run --command=scruple money.scruple.wallet` hint in
+the AppStream metadata, which `prepare()` rewords to the native `scruple`
+command.
 
 The binaries only hard-link `glibc`/`gcc-libs`; the windowing and OpenGL
 libraries (`libglvnd`, `wayland`, `libxkbcommon`, `libxcb`, `libX11`, …) are
