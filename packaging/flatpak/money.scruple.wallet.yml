@@ -68,4 +68,6 @@ modules:
           - wallet.json
           - wallet.json.lock
           - packaging/flatpak/cargo-sources.json
+          - packaging/orchard/tree
+          - orchard-dist
       - cargo-sources.json

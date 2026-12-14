@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  attestations: read
 
 concurrency:
   group: orchard-${{ github.event.release.tag_name || inputs.tag }}
@@ -31,6 +32,7 @@ jobs:
       github.repository == 'scruple-money/scruple' &&
       (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       # orchard-publish v0.5.5, pinned by commit. Keep in step with release.yml.
@@ -46,7 +48,7 @@ jobs:
           fi
 
       - name: Checkout the release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
 
@@ -57,6 +59,16 @@ jobs:
           gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" \
             -p 'money.scruple.wallet-linux-x86_64.asset.json' -D orchard-dist
           cat orchard-dist/*.asset.json
+
+      # Release files can be replaced, so only sign one that release.yml built.
+      # orchard-publish itself rejects one built for another version.
+      - name: Verify the asset metadata's build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify orchard-dist/money.scruple.wallet-linux-x86_64.asset.json \
+            -R "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
 
       - name: Fill in the release notes
         run: python3 packaging/orchard/set-release-notes.py "${TAG}"
