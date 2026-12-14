@@ -493,6 +493,15 @@ fn hash_header_with_vm(vm: &RandomXVM, header: &BlockHeader) -> Result<Hash32, P
         .map_err(|_| PowError::RandomX("unexpected hash length".into()))
 }
 
+/// Thread safe RandomX light mode verifier: `Send + Sync`, shared by reference across threads.
+///
+/// One light cache (about 256 MiB) is kept per seed, at most two seeds, least recently used
+/// evicted. Every `hash_header` call builds its own short lived `RandomXVM` on the shared cache
+/// and drops it when done, so threads never share a VM.
+///
+/// The first call for a new seed builds its cache while holding the internal lock, which blocks
+/// every other caller until it is done. Only pass seeds derived from validated chain state
+/// (`ChainState::randomx_seed_for` of a known header), never a seed taken from untrusted input.
 pub struct SharedVerifier {
     flags: RandomXFlag,
     caches: Mutex<Vec<(Hash32, SharedCache)>>,
@@ -530,6 +539,7 @@ impl SharedVerifier {
         Ok(cache)
     }
 
+    /// RandomX hash of `header` under `seed`, identical to `RandomXEngine::hash_header`.
     pub fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
         let cache = self.cache_for(seed)?;
         let vm = RandomXVM::new(self.flags, Some(cache.0), None)
