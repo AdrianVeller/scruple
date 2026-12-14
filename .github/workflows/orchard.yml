@@ -1,0 +1,90 @@
+name: Orchard
+
+# Signs and announces the Orchard release when a GitHub release is published.
+# release.yml's orchard-upload job already pushed the image to ghcr.io when the
+# tag was built; this workflow only signs the Nostr events that point at it, so
+# nothing reaches Orchard while the release is still a draft.
+# See packaging/orchard/README.md.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to announce on Orchard (e.g. v0.0.7)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  attestations: read
+
+concurrency:
+  group: orchard-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Sign and publish the Orchard release
+    # Only the Scruple repository publishes to Orchard, never a fork, and
+    # Orchard's stable channel carries full releases only.
+    if: >-
+      github.repository == 'scruple-money/scruple' &&
+      (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # orchard-publish v0.5.5, pinned by commit. Keep in step with release.yml.
+      ORCHARD_REV: 40358859d3847e4a5759a7c0848d19a727e2d37d
+    steps:
+      - name: Require the publisher key
+        env:
+          ORCHARD_NSEC: ${{ secrets.ORCHARD_NSEC }}
+        run: |
+          if [ -z "${ORCHARD_NSEC}" ]; then
+            echo "::error::The ORCHARD_NSEC repository secret is not set. Add the Scruple publisher key before publishing to Orchard (packaging/orchard/README.md)."
+            exit 1
+          fi
+
+      - name: Checkout the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Download the Orchard asset metadata from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" \
+            -p 'money.scruple.wallet-linux-x86_64.asset.json' -D orchard-dist
+          cat orchard-dist/*.asset.json
+
+      # Release files can be replaced, so only sign one that release.yml built.
+      # orchard-publish itself rejects one built for another version.
+      - name: Verify the asset metadata's build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify orchard-dist/money.scruple.wallet-linux-x86_64.asset.json \
+            -R "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+
+      - name: Fill in the release notes
+        run: python3 packaging/orchard/set-release-notes.py "${TAG}"
+
+      - name: Install orchard-publish
+        run: |
+          cargo install --locked --git https://github.com/Letdown2491/orchard \
+            --rev "${ORCHARD_REV}" orchard-publish
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Sign and publish the Orchard release
+        env:
+          ORCHARD_NSEC: ${{ secrets.ORCHARD_NSEC }}
+        run: |
+          set -euo pipefail
+          export ORCHARD_PUBLISH_VERSION="${TAG#v}"
+          orchard-publish packaging/orchard/money.scruple.wallet.publish.toml \
+            --asset orchard-dist/money.scruple.wallet-linux-x86_64.asset.json \
+            --legacy-oci
