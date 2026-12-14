@@ -1,0 +1,4 @@
+# Keep in sync with `dtolnay/rust-toolchain` `toolchain:` inputs in
+# `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+[toolchain]
+channel = "1.100.1"

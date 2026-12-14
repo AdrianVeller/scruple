@@ -33,10 +33,14 @@ use scruple::wallet::{
 
 use crate::byoe::ByoeWizardState;
 use crate::pairing::{
-    fetch_response_from_phone, push_final_vault_to_phone, LanPairingServer, LanVaultSyncServer,
+    push_final_vault_to_phone, LanPairingServer, LanVaultSyncServer, PhoneFetchJob,
 };
 use crate::snapshot::{classify_tx_for_wallet, ChainTxHistoryRow};
 use crate::webcam_qr::{list_cameras, CameraDeviceInfo, WebcamQrScanner};
+
+/// Label returned by [`SetupWizardState::submit_pasted_device_code`] when a phone Wi-Fi
+/// handoff QR started a background fetch (result arrives via `poll_lan_pairing`).
+pub const PHONE_FETCH_PENDING_LABEL: &str = "phone (fetching over Wi-Fi\u{2026})";
 
 // ---------------------------------------------------------------------------
 // Guided "Create Shared Vault" Wizard Types
@@ -245,6 +249,9 @@ pub struct SetupWizardState {
     pub enable_lan_fast_pair: bool,
     pub lan_server: Option<LanPairingServer>,
     pub lan_vault_server: Option<LanVaultSyncServer>,
+    /// In-flight background fetch of a phone's pairing response over LAN (`xslms1:l:` handoff),
+    /// polled from [`SetupWizardState::poll_lan_pairing`] so the UI thread never blocks on I/O.
+    pub phone_fetch_job: Option<PhoneFetchJob>,
     /// Phone-hosted ephemeral LAN endpoints discovered via `xslms1:l:` handoff QR so Step 4 can
     /// push the Final Vault directly over an outbound PC -> Phone connection (zero PC firewall rules!).
     pub paired_phone_handoffs: Vec<LanHandoffPointer>,
@@ -297,6 +304,7 @@ impl Default for SetupWizardState {
             enable_lan_fast_pair: false,
             lan_server: None,
             lan_vault_server: None,
+            phone_fetch_job: None,
             paired_phone_handoffs: Vec::new(),
             lan_final_pushed_count: Arc::new(AtomicUsize::new(0)),
             lan_final_push_stop: Arc::new(AtomicBool::new(false)),
@@ -342,6 +350,8 @@ impl SetupWizardState {
         if let Some(mut srv) = self.lan_vault_server.take() {
             srv.shutdown();
         }
+        // Dropping the job signals cancellation without blocking the UI thread.
+        self.phone_fetch_job = None;
         self.lan_final_push_stop.store(true, Ordering::Relaxed);
         self.lan_final_pushed_count.store(0, Ordering::Relaxed);
         if let Ok(mut e) = self.lan_final_push_error.lock() {
@@ -830,6 +840,20 @@ impl SetupWizardState {
         if self.step != WizardStep::PairDevices {
             return Ok(None);
         }
+        if let Some(res) = self
+            .phone_fetch_job
+            .as_ref()
+            .and_then(PhoneFetchJob::try_take)
+        {
+            let ptr = self
+                .phone_fetch_job
+                .take()
+                .map(|job| job.ptr)
+                .ok_or_else(|| "phone fetch job vanished".to_string())?;
+            let fetched = res?;
+            let label = self.accept_fetched_phone_response(ptr, &fetched, repaint_ctx)?;
+            return Ok(Some(label));
+        }
         let maybe_resp = self
             .lan_server
             .as_ref()
@@ -894,6 +918,12 @@ impl SetupWizardState {
         match self.step {
             WizardStep::PairDevices => {
                 match self.submit_pasted_device_code(&qr_text, repaint_ctx) {
+                    Ok(_) if self.phone_fetch_job.is_some() => {
+                        // Wi-Fi handoff QR: the response is fetched in the background and
+                        // reported via `poll_lan_pairing` once verified.
+                        self.stop_webcam();
+                        Ok(None)
+                    }
                     Ok(label) => {
                         self.stop_webcam();
                         Ok(Some(label))
@@ -936,6 +966,10 @@ impl SetupWizardState {
     }
 
     /// Validate and accept a pasted `xslms1:r:...` or `xslms1:k:...` code (or raw 166-hex in Custom mode).
+    ///
+    /// For a phone Wi-Fi handoff QR (`xslms1:l:`) this starts a background [`PhoneFetchJob`]
+    /// and returns [`PHONE_FETCH_PENDING_LABEL`]; the verified result is delivered later by
+    /// [`Self::poll_lan_pairing`].
     pub fn submit_pasted_device_code(
         &mut self,
         raw: &str,
@@ -956,20 +990,16 @@ impl SetupWizardState {
                         .into(),
                 );
             }
-            let fetched = fetch_response_from_phone(&ptr)?;
-            let msg = MultisigQrMessage::decode(&fetched)
-                .map_err(|e| format!("Could not verify response fetched from phone: {e}"))?;
-            return match msg {
-                MultisigQrMessage::Response(resp) => {
-                    resp.verify_for_session(self.network, &self.session_id, &pc_pk)
-                        .map_err(|e| format!("Phone response verification failed: {e}"))?;
-                    if !self.paired_phone_handoffs.contains(&ptr) {
-                        self.paired_phone_handoffs.push(ptr);
-                    }
-                    self.accept_verified_response(resp, repaint_ctx)
-                }
-                _ => Err("Phone Wi-Fi endpoint did not return a valid pairing response.".into()),
-            };
+            if self.phone_fetch_job.is_some() {
+                return Err(
+                    "Already fetching a pairing response from your phone over Wi-Fi \u{2014} please wait."
+                        .into(),
+                );
+            }
+            // SEC-25: the outbound LAN fetch (up to ~4 s connect + 5 s I/O) runs on a
+            // background worker; `poll_lan_pairing` verifies and accepts the result.
+            self.phone_fetch_job = Some(PhoneFetchJob::spawn(ptr, repaint_ctx)?);
+            return Ok(PHONE_FETCH_PENDING_LABEL.into());
         }
 
         if trimmed.to_ascii_lowercase().starts_with("xslms1:") {
@@ -1014,6 +1044,29 @@ impl SetupWizardState {
             )
         } else {
             Err("Expected a Scruple pairing code starting with xslms1:r: or xslms1:k:.".into())
+        }
+    }
+
+    /// Verify and accept a pairing response fetched in the background from a phone handoff.
+    fn accept_fetched_phone_response(
+        &mut self,
+        ptr: LanHandoffPointer,
+        fetched: &str,
+        repaint_ctx: Option<eframe::egui::Context>,
+    ) -> Result<String, String> {
+        let pc_pk = self.local_pc_pubkey()?;
+        let msg = MultisigQrMessage::decode(fetched)
+            .map_err(|e| format!("Could not verify response fetched from phone: {e}"))?;
+        match msg {
+            MultisigQrMessage::Response(resp) => {
+                resp.verify_for_session(self.network, &self.session_id, &pc_pk)
+                    .map_err(|e| format!("Phone response verification failed: {e}"))?;
+                if !self.paired_phone_handoffs.contains(&ptr) {
+                    self.paired_phone_handoffs.push(ptr);
+                }
+                self.accept_verified_response(resp, repaint_ctx)
+            }
+            _ => Err("Phone Wi-Fi endpoint did not return a valid pairing response.".into()),
         }
     }
 
@@ -2611,6 +2664,9 @@ pub struct MultisigState {
     pub partial_file_path: String,
     pub partial_tx: Option<PartialTx>,
     pub partial_error: Option<String>,
+    partial_summary_cache: Option<Result<PartialTxSummary, String>>,
+    #[cfg(test)]
+    summary_compute_count: usize,
     pub spend_success: Option<SpendBroadcastCelebration>,
     pub show_cosign_qr: bool,
     pub cosign_qr_cache: Option<(Network, String)>,
@@ -2661,6 +2717,9 @@ impl Default for MultisigState {
             partial_file_path: String::new(),
             partial_tx: None,
             partial_error: None,
+            partial_summary_cache: None,
+            #[cfg(test)]
+            summary_compute_count: 0,
             spend_success: None,
             show_cosign_qr: false,
             cosign_qr_cache: None,
@@ -2816,6 +2875,8 @@ impl MultisigState {
             .is_some_and(|cur| cur.txid() == other.txid());
 
         if same_tx {
+            self.cosign_qr_cache = None;
+            self.invalidate_partial_summary_cache();
             let partial = self.partial_tx.as_mut().unwrap();
             let added = partial
                 .merge_signatures(&other)
@@ -2823,7 +2884,6 @@ impl MultisigState {
             if let Ok(pretty) = serde_json::to_string_pretty(partial) {
                 self.partial_json_input = pretty;
             }
-            self.cosign_qr_cache = None;
             self.partial_error = None;
             self.cosign_webcam_error = None;
             self.stop_cosign_webcam();
@@ -2840,6 +2900,7 @@ impl MultisigState {
             self.partial_json_input = pretty;
             self.partial_tx = Some(other);
             self.cosign_qr_cache = None;
+            self.invalidate_partial_summary_cache();
             self.partial_error = None;
             self.cosign_webcam_error = None;
             self.show_cosign_qr = false;
@@ -3017,6 +3078,7 @@ impl MultisigState {
         self.partial_json_input = pretty;
         self.partial_tx = Some(partial);
         self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
         self.show_cosign_qr = false;
         self.partial_error = None;
         Ok(())
@@ -3029,6 +3091,7 @@ impl MultisigState {
         self.partial_json_input = pretty;
         self.partial_tx = Some(partial);
         self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
         self.show_cosign_qr = false;
         self.partial_error = None;
         Ok(())
@@ -3036,17 +3099,18 @@ impl MultisigState {
 
     /// Sign the loaded `PartialTx` with the active wallet and refresh the JSON & QR state.
     pub fn sign_loaded(&mut self, wallet: &Wallet) -> Result<usize, String> {
-        let partial = self
-            .partial_tx
-            .as_mut()
-            .ok_or_else(|| "Load a PartialTx first".to_string())?;
+        if self.partial_tx.is_none() {
+            return Err("Load a PartialTx first".to_string());
+        }
+        self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
+        let partial = self.partial_tx.as_mut().unwrap();
         let added = partial
             .sign_with_wallet(wallet)
             .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
-        self.cosign_qr_cache = None;
         self.partial_error = None;
         // Automatically show the scannable QR code when more approvals are still needed!
         let still_needs_approvals = self
@@ -3070,17 +3134,18 @@ impl MultisigState {
         expected_network: Option<Network>,
     ) -> Result<usize, String> {
         let other = parse_partial_tx_input(other_raw, expected_network)?;
-        let partial = self
-            .partial_tx
-            .as_mut()
-            .ok_or_else(|| "Load a base PartialTx first".to_string())?;
+        if self.partial_tx.is_none() {
+            return Err("Load a base PartialTx first".to_string());
+        }
+        self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
+        let partial = self.partial_tx.as_mut().unwrap();
         let added = partial
             .merge_signatures(&other)
             .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
-        self.cosign_qr_cache = None;
         self.partial_error = None;
         if self
             .summary()
@@ -3095,17 +3160,18 @@ impl MultisigState {
     /// Merge cosigner signatures from another `PartialTx` file on disk.
     pub fn merge_file(&mut self, path: &Path) -> Result<usize, String> {
         let other = PartialTx::load(path).map_err(|e| e.to_string())?;
-        let partial = self
-            .partial_tx
-            .as_mut()
-            .ok_or_else(|| "Load a base PartialTx first".to_string())?;
+        if self.partial_tx.is_none() {
+            return Err("Load a base PartialTx first".to_string());
+        }
+        self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
+        let partial = self.partial_tx.as_mut().unwrap();
         let added = partial
             .merge_signatures(&other)
             .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
-        self.cosign_qr_cache = None;
         self.partial_error = None;
         Ok(added)
     }
@@ -3118,10 +3184,12 @@ impl MultisigState {
         if phrase.trim().is_empty() {
             return Err("Enter your 24-word Paper Backup phrase first.".into());
         }
-        let partial = self
-            .partial_tx
-            .as_mut()
-            .ok_or_else(|| "Load a PartialTx first".to_string())?;
+        if self.partial_tx.is_none() {
+            return Err("Load a PartialTx first".to_string());
+        }
+        self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
+        let partial = self.partial_tx.as_mut().unwrap();
         let added = partial
             .sign_with_ephemeral_mnemonic(phrase.as_str(), vault)
             .map_err(|e| e.to_string())?;
@@ -3129,7 +3197,6 @@ impl MultisigState {
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
-        self.cosign_qr_cache = None;
         self.partial_error = None;
         self.emergency_sign_error = None;
         self.show_emergency_sign = false;
@@ -3149,6 +3216,7 @@ impl MultisigState {
         self.partial_json_input.clear();
         self.partial_error = None;
         self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
         self.show_cosign_qr = false;
         self.show_emergency_sign = false;
         self.emergency_phrase_input.zeroize();
@@ -3238,6 +3306,7 @@ impl MultisigState {
         self.partial_json_input = pretty;
         self.partial_tx = Some(partial);
         self.cosign_qr_cache = None;
+        self.invalidate_partial_summary_cache();
         self.show_cosign_qr = false;
         self.show_send_form = false;
         self.spend_success = None;
@@ -3245,9 +3314,23 @@ impl MultisigState {
         Ok(fee)
     }
 
-    pub fn summary(&self) -> Option<Result<PartialTxSummary, String>> {
+    fn invalidate_partial_summary_cache(&mut self) {
+        self.partial_summary_cache = None;
+    }
+
+    /// Return the cached `PartialTxSummary`, computing and verifying SQIsign signatures at most
+    /// once per loaded/signed/merged/imported/cleared state transition so egui redraws never
+    /// re-verify signatures every frame.
+    pub fn summary(&mut self) -> Option<Result<PartialTxSummary, String>> {
         let partial = self.partial_tx.as_ref()?;
-        Some(summarize_partial_tx(partial))
+        if self.partial_summary_cache.is_none() {
+            #[cfg(test)]
+            {
+                self.summary_compute_count += 1;
+            }
+            self.partial_summary_cache = Some(summarize_partial_tx(partial));
+        }
+        self.partial_summary_cache.clone()
     }
 }
 
@@ -3310,25 +3393,9 @@ pub fn summarize_partial_tx(partial: &PartialTx) -> Result<PartialTxSummary, Str
         .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
         .ok_or_else(|| "output sum overflow".to_string())?;
     let fee = total_in.saturating_sub(total_out);
-    let progress = partial.signature_progress().map_err(|e| e.to_string())?;
-    let mut valid_signer_pubkeys = HashSet::new();
-    for ps in &partial.signatures {
-        let (Ok(pk_raw), Ok(sig_raw)) = (
-            hex::decode(ps.pubkey_hex.trim()),
-            hex::decode(ps.sig_hex.trim()),
-        ) else {
-            continue;
-        };
-        let (Ok(pk), Ok(sig)) = (
-            TryInto::<[u8; PK_LEN]>::try_into(pk_raw),
-            TryInto::<[u8; scruple::crypto::SIG_LEN]>::try_into(sig_raw),
-        ) else {
-            continue;
-        };
-        if scruple::crypto::verify_signature(&pk, &sighash, &sig).is_ok() {
-            valid_signer_pubkeys.insert(hex::encode(pk));
-        }
-    }
+    let (progress, valid_signer_pubkeys) = partial
+        .signature_progress_and_signers()
+        .map_err(|e| e.to_string())?;
     let ready_to_finalize = !progress.is_empty()
         && progress
             .iter()
@@ -4004,5 +4071,93 @@ mod tests {
             st.current_receive_address().as_deref(),
             Some(manual_addr.as_str())
         );
+    }
+
+    #[test]
+    fn sec08_multisig_state_summary_caches_and_invalidates_on_mutations() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (w3, _) = Wallet::create_new();
+
+        let mut ms = MultisigState {
+            threshold: 2,
+            ..Default::default()
+        };
+        ms.append_pubkey_hex(&w1.keys[0].pubkey_hex);
+        ms.append_pubkey_hex(&w2.keys[0].pubkey_hex);
+        ms.append_pubkey_hex(&w3.keys[0].pubkey_hex);
+        let (desc, _) = ms.derive_vault().unwrap();
+        let vault_hash = desc.addr_hash().unwrap();
+
+        ms.vault_utxos = vec![SpendableUtxo {
+            outpoint: OutPoint {
+                height: 10,
+                tx_index: 0,
+                out_index: 0,
+            },
+            utxo: Utxo {
+                txid: [0x33u8; 32],
+                output: Output::new_v2(vault_hash, 2 * GRAINS_PER_SCRUPLE),
+                is_coinbase: false,
+            },
+            mature: true,
+        }];
+        ms.propose_vault_spend(
+            &w3.keys[0].address,
+            GRAINS_PER_SCRUPLE,
+            MIN_RELAY_FEE_PER_BYTE,
+        )
+        .unwrap();
+        let base_json = ms.partial_json_input.clone();
+
+        // Repeated summary() calls across egui frames must compute exactly ONCE.
+        assert_eq!(ms.summary_compute_count, 0);
+        for _ in 0..10 {
+            let sum = ms.summary().unwrap().unwrap();
+            assert_eq!(sum.progress[0].1, 0);
+            assert!(!sum.ready_to_finalize);
+            assert!(sum.valid_signer_pubkeys.is_empty());
+        }
+        assert_eq!(
+            ms.summary_compute_count, 1,
+            "summary() must return cached result across repeated calls"
+        );
+
+        // Signing invalidates the cache (sign_loaded recomputes once internally).
+        assert_eq!(ms.sign_loaded(&w1).unwrap(), 1);
+        assert_eq!(ms.summary_compute_count, 2);
+        for _ in 0..5 {
+            let sum = ms.summary().unwrap().unwrap();
+            assert_eq!(sum.progress[0].1, 1);
+            assert!(!sum.ready_to_finalize);
+            assert!(sum.valid_signer_pubkeys.contains(&w1.keys[0].pubkey_hex));
+        }
+        assert_eq!(ms.summary_compute_count, 2);
+
+        // Merging a second cosigner invalidates and updates the cache.
+        let mut ms2 = MultisigState::default();
+        ms2.load_partial_json(&base_json).unwrap();
+        assert_eq!(ms2.sign_loaded(&w2).unwrap(), 1);
+        assert_eq!(ms.merge_json(&ms2.partial_json_input).unwrap(), 1);
+        assert_eq!(ms.summary_compute_count, 3);
+        for _ in 0..5 {
+            let sum = ms.summary().unwrap().unwrap();
+            assert_eq!(sum.progress[0].1, 2);
+            assert!(sum.ready_to_finalize);
+            assert!(sum.valid_signer_pubkeys.contains(&w1.keys[0].pubkey_hex));
+            assert!(sum.valid_signer_pubkeys.contains(&w2.keys[0].pubkey_hex));
+        }
+        assert_eq!(ms.summary_compute_count, 3);
+
+        // Loading a fresh PartialTx invalidates the cache.
+        ms.load_partial_json(&base_json).unwrap();
+        let sum_reloaded = ms.summary().unwrap().unwrap();
+        assert_eq!(sum_reloaded.progress[0].1, 0);
+        assert_eq!(ms.summary_compute_count, 4);
+
+        // Clearing invalidates the cache and returns None without recomputing.
+        ms.clear_partial_tx();
+        assert!(ms.summary().is_none());
+        assert_eq!(ms.summary_compute_count, 4);
     }
 }

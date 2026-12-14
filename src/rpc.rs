@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,10 +13,17 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
-use crate::crypto::{format_address, parse_address, parse_address_for_network, Hash32};
+use crate::crypto::{
+    format_address, format_address_bech32m, parse_address, parse_address_for_network,
+    parse_address_with_network, Hash32,
+};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
-use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
-use crate::pow::{random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256};
+use crate::params::{
+    NetworkParams, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE,
+};
+use crate::pow::{
+    bits_to_target, random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256,
+};
 use crate::types::{Block, OutPoint, Output, Transaction, TxBump, Utxo};
 
 pub const RPC_COOKIE_FILENAME: &str = ".cookie";
@@ -37,6 +44,10 @@ pub const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+/// Maximum concurrent RPC connections permitted from a single non-loopback IP address.
+pub const MAX_CONCURRENT_RPC_CONNS_PER_IP: usize = 16;
+/// Maximum HTTP response size accepted by the RPC client (`call_rpc` / `call_rpc_with_timeout`).
+pub const MAX_RPC_CLIENT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of address hashes accepted in a single `utxos` / `address_history` RPC call.
 pub const MAX_ADDR_HASH_FILTER: usize = 1_000;
 /// Default page size returned by `address_history` when `limit` is omitted.
@@ -472,7 +483,11 @@ fn verify_auth(
     }
     if let Some(auth) = auth_header {
         let trimmed = auth.trim();
-        let rest = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+        let rest = if trimmed
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"basic "))
+        {
             &trimmed[6..]
         } else {
             return false;
@@ -530,6 +545,91 @@ pub fn start_rpc_with_addr(
     start_rpc_with_addr_and_token(ctx, bind_addr, data_dir, None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcConnReject {
+    GlobalLimit,
+    PerIpLimit,
+}
+
+#[derive(Debug)]
+struct RpcConnTracker {
+    active: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct ConnSlotGuard {
+    tracker: Arc<RpcConnTracker>,
+    tracked_ip: Option<IpAddr>,
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        if let Some(ip) = self.tracked_ip {
+            let mut map = self
+                .tracker
+                .per_ip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&ip) {
+                if *count <= 1 {
+                    map.remove(&ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.tracker.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl RpcConnTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            per_ip: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn ip_count(&self, ip: IpAddr) -> usize {
+        let canonical = ip.to_canonical();
+        let map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&canonical).copied().unwrap_or(0)
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        max_total: usize,
+        max_per_ip: usize,
+    ) -> Result<ConnSlotGuard, RpcConnReject> {
+        let prev = self.active.fetch_add(1, Ordering::AcqRel);
+        let mut guard = ConnSlotGuard {
+            tracker: Arc::clone(self),
+            tracked_ip: None,
+        };
+        if prev >= max_total {
+            return Err(RpcConnReject::GlobalLimit);
+        }
+        let canonical = peer_ip.to_canonical();
+        if !canonical.is_loopback() {
+            let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(canonical).or_insert(0);
+            if *entry >= max_per_ip {
+                return Err(RpcConnReject::PerIpLimit);
+            }
+            *entry += 1;
+            guard.tracked_ip = Some(canonical);
+        }
+        Ok(guard)
+    }
+}
+
 /// Start RPC with an optional persistent static token and return `(bound_addr, active_token)`.
 pub fn start_rpc_with_addr_and_token(
     ctx: Arc<NodeContext>,
@@ -537,6 +637,16 @@ pub fn start_rpc_with_addr_and_token(
     data_dir: &Path,
     static_token: Option<&str>,
 ) -> std::io::Result<(SocketAddr, String)> {
+    let (local_addr, cookie, _tracker) = start_rpc_inner(ctx, bind_addr, data_dir, static_token)?;
+    Ok((local_addr, cookie))
+}
+
+fn start_rpc_inner(
+    ctx: Arc<NodeContext>,
+    bind_addr: &str,
+    data_dir: &Path,
+    static_token: Option<&str>,
+) -> std::io::Result<(SocketAddr, String, Arc<RpcConnTracker>)> {
     let (cookie, is_static) = match static_token {
         Some(raw) => {
             let validated = validate_static_rpc_token(raw)
@@ -567,38 +677,52 @@ pub fn start_rpc_with_addr_and_token(
     }
 
     let expected_cookie = Arc::new(cookie.clone());
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let conn_tracker = RpcConnTracker::new();
+    let tracker_for_loop = Arc::clone(&conn_tracker);
     let mine_lock = Arc::new(std::sync::Mutex::new(()));
 
     thread::spawn(move || {
         while !ctx.is_shutdown() {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
                     let _ = stream.set_nonblocking(false);
-                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONCURRENT_RPC_CONNS {
-                        active_conns.fetch_sub(1, Ordering::AcqRel);
-                        let mut s = stream;
-                        let _ = write_http_json(
-                            &mut s,
-                            "503 Service Unavailable",
-                            None,
-                            &RpcResponse {
-                                ok: false,
-                                result: None,
-                                error: Some("too many concurrent RPC connections".into()),
-                            },
-                        );
-                        continue;
-                    }
+                    let slot_guard = match tracker_for_loop.try_acquire(
+                        peer.ip(),
+                        MAX_CONCURRENT_RPC_CONNS,
+                        MAX_CONCURRENT_RPC_CONNS_PER_IP,
+                    ) {
+                        Ok(guard) => guard,
+                        Err(reject) => {
+                            let mut s = stream;
+                            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                            let msg = match reject {
+                                RpcConnReject::GlobalLimit => "too many concurrent RPC connections",
+                                RpcConnReject::PerIpLimit => {
+                                    "too many concurrent RPC connections from this IP"
+                                }
+                            };
+                            let _ = write_http_json(
+                                &mut s,
+                                "503 Service Unavailable",
+                                None,
+                                &RpcResponse {
+                                    ok: false,
+                                    result: None,
+                                    error: Some(msg.into()),
+                                },
+                            );
+                            continue;
+                        }
+                    };
                     let req_ctx = Arc::clone(&ctx);
                     let req_cookie = Arc::clone(&expected_cookie);
-                    let counter = Arc::clone(&active_conns);
                     let req_mine_lock = Arc::clone(&mine_lock);
-                    thread::spawn(move || {
+                    if let Err(e) = thread::Builder::new().spawn(move || {
+                        let _slot_guard = slot_guard;
                         let _ = handle_http(req_ctx, stream, &req_cookie, &req_mine_lock);
-                        counter.fetch_sub(1, Ordering::AcqRel);
-                    });
+                    }) {
+                        eprintln!("[rpc] failed to spawn connection handler thread: {e}");
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(25));
@@ -613,7 +737,7 @@ pub fn start_rpc_with_addr_and_token(
         }
     });
 
-    Ok((local_addr, cookie))
+    Ok((local_addr, cookie, conn_tracker))
 }
 
 enum HttpParseError {
@@ -1382,7 +1506,10 @@ fn dispatch_rpc(
                 }
                 Err(e) => return err_resp(e),
             };
-            let seen = ctx.chain.lock().unwrap().seen_addresses(&filter);
+            let seen = match ctx.chain.lock().unwrap().try_seen_addresses(&filter) {
+                Ok(v) => v,
+                Err(e) => return err_resp(format!("failed to query seen addresses: {e}")),
+            };
             let out: Vec<String> = seen.into_iter().map(hex::encode).collect();
             ok_resp(serde_json::to_value(out).unwrap())
         }
@@ -1405,8 +1532,11 @@ fn dispatch_rpc(
             let c = ctx.chain.lock().unwrap();
             let next_h = c.height() + 1;
             let maturity = c.params.coinbase_maturity;
-            let list: Vec<SpendableUtxo> = c
-                .utxos_for_addresses(&filter)
+            let utxos = match c.try_utxos_for_addresses(&filter) {
+                Ok(v) => v,
+                Err(e) => return err_resp(format!("failed to query UTXOs: {e}")),
+            };
+            let list: Vec<SpendableUtxo> = utxos
                 .into_iter()
                 .map(|(op, u)| {
                     let mature = !u.is_coinbase || next_h >= op.height.saturating_add(maturity);
@@ -1923,9 +2053,11 @@ fn dispatch_rpc(
                 let w_cancel = Arc::clone(&cancel);
                 let w_done = Arc::clone(&watcher_done);
                 let watcher = thread::spawn(move || {
-                    while !w_done.load(Ordering::Relaxed) {
+                    let _cancel_guard =
+                        WatcherCancelGuard::new(Arc::clone(&w_cancel), Arc::clone(&w_done));
+                    while !w_done.load(Ordering::Acquire) {
                         if w_ctx.is_shutdown() {
-                            w_cancel.store(true, Ordering::Relaxed);
+                            w_cancel.store(true, Ordering::SeqCst);
                             break;
                         }
                         thread::sleep(Duration::from_millis(100));
@@ -1939,7 +2071,7 @@ fn dispatch_rpc(
                     Arc::clone(&cancel),
                     Arc::clone(&hash_counter),
                 );
-                watcher_done.store(true, Ordering::Relaxed);
+                watcher_done.store(true, Ordering::SeqCst);
                 let _ = watcher.join();
                 let solved = match solved_res {
                     Ok(Some((hdr, _hash))) => hdr,
@@ -1996,6 +2128,44 @@ fn dispatch_rpc(
 // Minimal std-only HTTP JSON-RPC client
 // ---------------------------------------------------------------------------
 
+/// Classified JSON-RPC client failure distinguishing whether the server could
+/// have received and processed the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcCallError {
+    /// Failed before transmitting any request bytes to the server (DNS/TCP connect,
+    /// socket setup, JSON serialization, or initial write failure with 0 bytes sent).
+    /// Safe for callers to roll back local pending state.
+    PreTransmit(String),
+    /// Server explicitly responded with a valid JSON-RPC error (`ok == false`).
+    /// Safe for callers to roll back local pending state because the node rejected it.
+    ServerRejected(String),
+    /// Request bytes were written/flushed and the subsequent flush, response read,
+    /// or HTTP/JSON response decode failed (socket closed, timeout, malformed/truncated
+    /// response). The server may have accepted the request — callers must preserve
+    /// local double-spend locks until verified.
+    AmbiguousPostTransmit(String),
+}
+
+impl RpcCallError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::PreTransmit(m) | Self::ServerRejected(m) | Self::AmbiguousPostTransmit(m) => m,
+        }
+    }
+
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self, Self::AmbiguousPostTransmit(_))
+    }
+}
+
+impl std::fmt::Display for RpcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RpcCallError {}
+
 /// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token
 /// using the default 300-second read timeout.
 pub fn call_rpc(
@@ -2013,6 +2183,38 @@ pub fn call_rpc(
     )
 }
 
+/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token
+/// using the default 300-second read timeout, returning a classified [`RpcCallError`].
+pub fn call_rpc_classified(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+) -> Result<serde_json::Value, RpcCallError> {
+    call_rpc_with_timeout_classified(
+        rpc_addr,
+        method,
+        params,
+        cookie,
+        Some(Duration::from_secs(300)),
+    )
+}
+
+fn read_rpc_response_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut raw_bytes = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| e.to_string())?;
+    if raw_bytes.len() > max_bytes {
+        return Err(format!(
+            "RPC response exceeds maximum size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(raw_bytes).map_err(|_| "RPC response is not valid UTF-8".to_string())
+}
+
 /// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token and
 /// an explicit read timeout (`None` disables the read timeout, useful for long-running
 /// synchronous RPCs such as `mine` on high-difficulty networks).
@@ -2023,33 +2225,49 @@ pub fn call_rpc_with_timeout(
     cookie: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<serde_json::Value, String> {
+    call_rpc_with_timeout_classified(rpc_addr, method, params, cookie, timeout)
+        .map_err(|e| e.to_string())
+}
+
+/// Classified variant of [`call_rpc_with_timeout`] distinguishing pre-transmit errors,
+/// explicit server rejections, and ambiguous post-transmit failures.
+pub fn call_rpc_with_timeout_classified(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value, RpcCallError> {
     let addr = rpc_addr
         .strip_prefix("http://")
         .unwrap_or(rpc_addr)
         .trim_end_matches('/');
 
     let mut stream = if let Ok(mut addrs) = addr.to_socket_addrs() {
-        let sock = addrs
-            .next()
-            .ok_or_else(|| format!("failed to resolve RPC address {addr}"))?;
-        TcpStream::connect_timeout(&sock, Duration::from_secs(5))
-            .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+        let sock = addrs.next().ok_or_else(|| {
+            RpcCallError::PreTransmit(format!("failed to resolve RPC address {addr}"))
+        })?;
+        TcpStream::connect_timeout(&sock, Duration::from_secs(5)).map_err(|e| {
+            RpcCallError::PreTransmit(format!("failed to connect to node at {addr}: {e}"))
+        })?
     } else {
-        TcpStream::connect(addr).map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+        TcpStream::connect(addr).map_err(|e| {
+            RpcCallError::PreTransmit(format!("failed to connect to node at {addr}: {e}"))
+        })?
     };
 
     stream
         .set_read_timeout(timeout)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
 
     let req = RpcRequest {
         method: method.to_string(),
         params,
     };
-    let body = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(&req).map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
     let auth_line = match cookie {
         Some(c) => format!("X-Scruple-Cookie: {}\r\n", c.trim()),
         None => String::new(),
@@ -2059,25 +2277,50 @@ pub fn call_rpc_with_timeout(
         body.len(),
         body
     );
-    stream
-        .write_all(http.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
 
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
-    let (headers, json_body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let req_bytes = http.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => {
+                let msg = "failed to write whole RPC request (write zero)".to_string();
+                return Err(if written == 0 {
+                    RpcCallError::PreTransmit(msg)
+                } else {
+                    RpcCallError::AmbiguousPostTransmit(msg)
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(if written == 0 {
+                    RpcCallError::PreTransmit(e.to_string())
+                } else {
+                    RpcCallError::AmbiguousPostTransmit(e.to_string())
+                });
+            }
+        }
+    }
+    stream
+        .flush()
+        .map_err(|e| RpcCallError::AmbiguousPostTransmit(e.to_string()))?;
+
+    let raw = read_rpc_response_bounded(&mut stream, MAX_RPC_CLIENT_RESPONSE_BYTES)
+        .map_err(RpcCallError::AmbiguousPostTransmit)?;
+    let (headers, json_body) = raw.split_once("\r\n\r\n").ok_or_else(|| {
+        RpcCallError::AmbiguousPostTransmit("malformed HTTP response".to_string())
+    })?;
     let status_line = headers.lines().next().unwrap_or("");
-    let resp: RpcResponse = serde_json::from_str(json_body)
-        .map_err(|e| format!("bad RPC response JSON ({status_line}): {e}"))?;
+    let resp: RpcResponse = serde_json::from_str(json_body).map_err(|e| {
+        RpcCallError::AmbiguousPostTransmit(format!("bad RPC response JSON ({status_line}): {e}"))
+    })?;
     if resp.ok {
         Ok(resp.result.unwrap_or(serde_json::Value::Null))
     } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| format!("RPC error ({status_line})")))
+        Err(RpcCallError::ServerRejected(
+            resp.error
+                .unwrap_or_else(|| format!("RPC error ({status_line})")),
+        ))
     }
 }
 
@@ -2102,6 +2345,7 @@ pub struct ContinuousMineConfig {
     pub poll_interval: Duration,
     /// How frequently live hashrate stats are printed to stderr (default 5s).
     pub stats_interval: Duration,
+    pub idle: Option<crate::idle::IdleConfig>,
 }
 
 /// Summary statistics returned when [`run_continuous_miner`] stops cleanly.
@@ -2154,6 +2398,180 @@ fn try_reload_cookie(
     } else {
         Ok(false)
     }
+}
+
+/// RAII guard for miner tip/shutdown watcher threads: if the watcher exits abnormally
+/// (e.g., via panic) before the mining round marks `done = true`, it immediately sets
+/// `cancel = true` so `RandomXMiner::mine_header` cannot wedge indefinitely.
+struct WatcherCancelGuard {
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl WatcherCancelGuard {
+    fn new(cancel: Arc<AtomicBool>, done: Arc<AtomicBool>) -> Self {
+        Self { cancel, done }
+    }
+}
+
+impl Drop for WatcherCancelGuard {
+    fn drop(&mut self) {
+        if !self.done.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn parse_hash32_hex(raw: &str, label: &str) -> Result<Hash32, String> {
+    let bytes = hex::decode(raw).map_err(|e| format!("invalid {label} hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedBlockTemplate {
+    height: u64,
+    prev_hash: Hash32,
+    seed: Hash32,
+    block: Block,
+    verified_payout_address: String,
+}
+
+/// Strictly parse and cryptographically/structurally verify a `get_block_template` RPC response
+/// before the solo miner commits any RandomX hashpower to it.
+fn verify_block_template(
+    tpl: &serde_json::Value,
+    expected_reward_address: &str,
+) -> Result<VerifiedBlockTemplate, String> {
+    let (expected_net, expected_ver, expected_hash) =
+        parse_address_with_network(expected_reward_address)?;
+
+    let height = tpl
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .filter(|&h| h >= 1)
+        .ok_or_else(|| "template missing valid height (>= 1)".to_string())?;
+
+    let prev_hash_hex = tpl
+        .get("prev_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "template missing prev_hash".to_string())?;
+    let prev_hash = parse_hash32_hex(prev_hash_hex, "template prev_hash")?;
+
+    let seed_hex = tpl
+        .get("seed_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "template missing seed_hash".to_string())?;
+    let seed = parse_hash32_hex(seed_hex, "template seed_hash")?;
+
+    let block_hex = tpl
+        .get("block_hex")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "template missing block_hex".to_string())?;
+    if block_hex.len() > MAX_BLOCK_SIZE * 2 {
+        return Err(format!(
+            "template block_hex exceeds MAX_BLOCK_SIZE ({} > {})",
+            block_hex.len(),
+            MAX_BLOCK_SIZE * 2
+        ));
+    }
+    let block_raw =
+        hex::decode(block_hex).map_err(|e| format!("invalid block_hex in template: {e}"))?;
+    if block_raw.len() > MAX_BLOCK_SIZE {
+        return Err(format!(
+            "template block exceeds MAX_BLOCK_SIZE ({} > {MAX_BLOCK_SIZE})",
+            block_raw.len()
+        ));
+    }
+    let block = Block::from_bytes(&block_raw)
+        .map_err(|e| format!("failed to decode template block: {e}"))?;
+
+    if block.header.version != BLOCK_VERSION {
+        return Err(format!(
+            "template header version {} does not match BLOCK_VERSION ({BLOCK_VERSION})",
+            block.header.version
+        ));
+    }
+    let target = bits_to_target(block.header.target_bits)
+        .map_err(|e| format!("template has invalid target_bits: {e}"))?;
+    if let Some(net) = expected_net {
+        let max_target = bits_to_target(NetworkParams::for_network(net).max_target_bits)
+            .expect("valid max_target_bits");
+        if target > max_target {
+            return Err(format!(
+                "template target_bits 0x{:08x} exceeds network max_target_bits",
+                block.header.target_bits
+            ));
+        }
+    }
+
+    if block.header.prev_hash != prev_hash {
+        return Err(format!(
+            "template prev_hash mismatch: JSON {} != header {}",
+            hex::encode(prev_hash),
+            hex::encode(block.header.prev_hash)
+        ));
+    }
+
+    let cb = block
+        .transactions
+        .first()
+        .ok_or_else(|| "template block has no transactions (missing coinbase)".to_string())?;
+    if !cb.inputs.is_empty() || !cb.auth.is_empty() {
+        return Err("template coinbase transaction must have empty inputs and auth".to_string());
+    }
+    if cb.coinbase_height != Some(height) {
+        return Err(format!(
+            "template coinbase height {:?} does not match template height {height}",
+            cb.coinbase_height
+        ));
+    }
+    if cb.outputs.is_empty() {
+        return Err("template coinbase transaction has no outputs".to_string());
+    }
+    if cb.outputs.len() != 1 {
+        return Err(format!(
+            "template coinbase transaction has unexpected extra outputs (expected 1, got {})",
+            cb.outputs.len()
+        ));
+    }
+    let cb_out = &cb.outputs[0];
+    let verified_payout_address = match expected_net {
+        Some(net) => format_address_bech32m(net, cb_out.addr_version, &cb_out.addr_hash),
+        None => format_address(cb_out.addr_version, &cb_out.addr_hash),
+    };
+    if cb_out.addr_version != expected_ver || cb_out.addr_hash != expected_hash {
+        return Err(format!(
+            "template coinbase payout address mismatch: got {verified_payout_address}, expected {expected_reward_address}"
+        ));
+    }
+    if cb_out.amount < BLOCK_REWARD {
+        return Err(format!(
+            "template coinbase payout {} is below BLOCK_REWARD ({BLOCK_REWARD})",
+            cb_out.amount
+        ));
+    }
+    if block.transactions[1..].iter().any(Transaction::is_coinbase) {
+        return Err("template block contains unexpected non-zero coinbase transaction".to_string());
+    }
+
+    let computed_merkle = Block::compute_merkle_root(&block.transactions);
+    if block.header.merkle_root != computed_merkle {
+        return Err(format!(
+            "template merkle_root mismatch: header {} != computed {}",
+            hex::encode(block.header.merkle_root),
+            hex::encode(computed_merkle)
+        ));
+    }
+
+    Ok(VerifiedBlockTemplate {
+        height,
+        prev_hash,
+        seed,
+        block,
+        verified_payout_address,
+    })
 }
 
 fn current_cookie(active_cookie: &Mutex<Option<String>>) -> Option<String> {
@@ -2210,6 +2628,7 @@ where
     );
 
     let mut miner = RandomXMiner::new(mode);
+    miner.set_idle_gate(config.idle.map(crate::idle::IdleGate::start));
     let hash_counter = Arc::new(AtomicU64::new(0));
     let blocks_found = Arc::new(AtomicU64::new(0));
     let current_height = Arc::new(AtomicU64::new(0));
@@ -2317,39 +2736,18 @@ where
             }
         };
 
-        let height = tpl["height"].as_u64().unwrap_or(0);
-        let prev_hash_hex = tpl["prev_hash"].as_str().unwrap_or("").to_string();
-        let seed_hex = tpl["seed_hash"].as_str().unwrap_or("");
-        let block_hex = tpl["block_hex"].as_str().unwrap_or("");
-
-        let seed_raw = match hex::decode(seed_hex) {
-            Ok(b) => b,
+        let verified = match verify_block_template(&tpl, &current_reward_address) {
+            Ok(v) => v,
             Err(e) => {
-                fatal_err = Some(format!("invalid seed_hash in template: {e}"));
+                fatal_err = Some(format!("rejected invalid block template: {e}"));
                 break;
             }
         };
-        let seed: Hash32 = match seed_raw.try_into() {
-            Ok(s) => s,
-            Err(_) => {
-                fatal_err = Some("template seed_hash is not 32 bytes".into());
-                break;
-            }
-        };
-        let block_raw = match hex::decode(block_hex) {
-            Ok(b) => b,
-            Err(e) => {
-                fatal_err = Some(format!("invalid block_hex in template: {e}"));
-                break;
-            }
-        };
-        let mut block = match Block::from_bytes(&block_raw) {
-            Ok(b) => b,
-            Err(e) => {
-                fatal_err = Some(format!("failed to decode template block: {e}"));
-                break;
-            }
-        };
+        let height = verified.height;
+        let expected_tip = verified.prev_hash;
+        let seed = verified.seed;
+        let mut block = verified.block;
+        let verified_payout_address = verified.verified_payout_address;
 
         current_height.store(height, Ordering::Relaxed);
 
@@ -2357,7 +2755,7 @@ where
             if config.full_mem {
                 eprintln!(
                     "[miner] initializing RandomX Full-Memory dataset (~2 GB) for seed {}..",
-                    &seed_hex[..seed_hex.len().min(12)]
+                    hex::encode(&seed[..6])
                 );
             }
             initializing.store(true, Ordering::Relaxed);
@@ -2388,12 +2786,13 @@ where
             let rpc_w = config.rpc_addr.clone();
             let cookie_w = Arc::clone(&active_cookie);
             let cookie_path_w = config.cookie_path.clone();
-            let expected_tip = prev_hash_hex.clone();
             thread::spawn(move || {
+                let _cancel_guard =
+                    WatcherCancelGuard::new(Arc::clone(&cancel_w), Arc::clone(&done_w));
                 let template_started = Instant::now();
                 let refresh_interval = Duration::from_secs(45);
                 let mut last_poll = Instant::now();
-                while !done_w.load(Ordering::Relaxed) {
+                while !done_w.load(Ordering::Acquire) {
                     if stop_w.load(Ordering::Relaxed) {
                         cancel_w.store(true, Ordering::SeqCst);
                         break;
@@ -2407,17 +2806,27 @@ where
                         let cur_tok = current_cookie(&cookie_w);
                         match call_rpc(&rpc_w, "info", serde_json::json!({}), cur_tok.as_deref()) {
                             Ok(info_val) => {
-                                if let Some(tip) = info_val.get("tip_hash").and_then(|v| v.as_str())
+                                if let Some(tip_str) =
+                                    info_val.get("tip_hash").and_then(|v| v.as_str())
                                 {
-                                    if !expected_tip.is_empty() && tip != expected_tip {
-                                        eprintln!(
-                                            "[miner] tip changed ({}.. -> {}..); refreshing template for height {height}",
-                                            &expected_tip[..expected_tip.len().min(12)],
-                                            &tip[..tip.len().min(12)]
-                                        );
-                                        stale_w.store(true, Ordering::SeqCst);
-                                        cancel_w.store(true, Ordering::SeqCst);
-                                        break;
+                                    match parse_hash32_hex(tip_str, "info tip_hash") {
+                                        Ok(tip) => {
+                                            if tip != expected_tip {
+                                                eprintln!(
+                                                    "[miner] tip changed ({}.. -> {}..); refreshing template for height {height}",
+                                                    hex::encode(&expected_tip[..6]),
+                                                    hex::encode(&tip[..6])
+                                                );
+                                                stale_w.store(true, Ordering::SeqCst);
+                                                cancel_w.store(true, Ordering::SeqCst);
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[miner] watcher received invalid tip_hash from RPC info ({e}); ignoring"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2461,7 +2870,7 @@ where
         match solved {
             Ok(Some((solved_hdr, pow_hash))) => {
                 block.header = solved_hdr;
-                let block_hash_hex = hex::encode(block.header.block_hash());
+                let block_hash = block.header.block_hash();
                 let block_hex_payload = hex::encode(block.to_bytes());
                 let submit_cookie = current_cookie(&active_cookie);
                 let submit_res = match call_rpc(
@@ -2510,9 +2919,9 @@ where
                             .unwrap_or(height);
                         eprintln!(
                             "[miner] FOUND BLOCK! height={accepted_h} hash={}.. pow={}.. payout={} became_tip={became_tip} (total_found={})",
-                            &block_hash_hex[..16],
+                            hex::encode(&block_hash[..8]),
                             hex::encode(&pow_hash[..8]),
-                            current_reward_address,
+                            verified_payout_address,
                             stats.blocks_found
                         );
                         match on_block_found(accepted_h, &current_reward_address) {
@@ -3287,6 +3696,7 @@ mod tests {
             max_blocks: Some(3),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
+            idle: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stats = run_continuous_miner_with_payout(&cfg, stop, |_height, _used| {
@@ -3531,6 +3941,7 @@ mod tests {
             max_blocks: Some(1),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
+            idle: None,
         };
         let err = run_continuous_miner(&cfg_no_path, Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(
@@ -3549,6 +3960,7 @@ mod tests {
             max_blocks: Some(1),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
+            idle: None,
         };
         let stats = run_continuous_miner(&cfg_reload, Arc::new(AtomicBool::new(false)))
             .expect("miner should reload rotated .cookie and mine 1 block");
@@ -3556,5 +3968,503 @@ mod tests {
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_mock_http_rpc_request(stream: &mut TcpStream) -> Option<RpcRequest> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut content_len = 0usize;
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().ok()?;
+                }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    fn build_template_json(
+        block: &Block,
+        seed: Hash32,
+        height: u64,
+        prev_hash_hex: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "height": height,
+            "prev_hash": prev_hash_hex,
+            "merkle_root": hex::encode(block.header.merkle_root),
+            "timestamp": block.header.timestamp,
+            "target_bits": format!("0x{:08x}", block.header.target_bits),
+            "target_bits_u32": block.header.target_bits,
+            "seed_hash": hex::encode(seed),
+            "tx_count": block.transactions.len(),
+            "header_hex": hex::encode(block.header.to_bytes()),
+            "block_hex": hex::encode(block.to_bytes()),
+        })
+    }
+
+    #[test]
+    fn sec06_utf8_auth_header_does_not_panic_or_leak_rpc_slots() {
+        let dir = temp_dir("sec06_utf8_auth");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie, tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+        let addr_str = addr.to_string();
+
+        // Send 70 requests (> MAX_CONCURRENT_RPC_CONNS = 64) with a multi-byte UTF-8 Authorization
+        // header where byte index 6 lands inside `'é'`. Every request must cleanly return 401.
+        let body = r#"{"method":"info","params":{}}"#;
+        let raw_req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nAuthorization: aaaaa\u{00e9}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for i in 0..70 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                "request #{i} expected 401 Unauthorized, got: {resp}"
+            );
+        }
+
+        // Subsequent authenticated `info` request must succeed with 200 OK (no 503 slot exhaustion).
+        let auth_req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(auth_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "authenticated info expected 200 OK, got: {resp}"
+        );
+        assert!(resp.contains("\"ok\":true"), "resp={resp}");
+
+        // Wait briefly for handler threads to finish dropping their ConnSlotGuard and assert 0 active.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tracker.active_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tracker.active_count(),
+            0,
+            "active_conns must return to 0 after all requests complete"
+        );
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec06_non_loopback_per_ip_cap_and_raii_panic_release() {
+        let tracker = RpcConnTracker::new();
+        let lan_a: IpAddr = "192.168.1.50".parse().unwrap();
+        let lan_a_v6_mapped: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        let lan_b: IpAddr = "192.168.1.51".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let mut a_guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC_CONNS_PER_IP {
+            a_guards.push(
+                tracker
+                    .try_acquire(
+                        lan_a,
+                        MAX_CONCURRENT_RPC_CONNS,
+                        MAX_CONCURRENT_RPC_CONNS_PER_IP,
+                    )
+                    .expect("within per-IP cap"),
+            );
+        }
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS_PER_IP);
+        assert_eq!(tracker.ip_count(lan_a), MAX_CONCURRENT_RPC_CONNS_PER_IP);
+
+        // Same IP (direct or IPv4-mapped IPv6) is rejected with PerIpLimit.
+        assert_eq!(
+            tracker
+                .try_acquire(
+                    lan_a,
+                    MAX_CONCURRENT_RPC_CONNS,
+                    MAX_CONCURRENT_RPC_CONNS_PER_IP
+                )
+                .err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        assert_eq!(
+            tracker
+                .try_acquire(
+                    lan_a_v6_mapped,
+                    MAX_CONCURRENT_RPC_CONNS,
+                    MAX_CONCURRENT_RPC_CONNS_PER_IP
+                )
+                .err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS_PER_IP);
+
+        // Distinct non-loopback IP is unaffected.
+        let b_guard = tracker
+            .try_acquire(
+                lan_b,
+                MAX_CONCURRENT_RPC_CONNS,
+                MAX_CONCURRENT_RPC_CONNS_PER_IP,
+            )
+            .expect("distinct LAN host should still be allowed");
+        assert_eq!(tracker.ip_count(lan_b), 1);
+
+        // Loopback is exempt from the per-IP cap (bounded only by global MAX_CONCURRENT_RPC_CONNS).
+        let mut loop_guards = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_RPC_CONNS_PER_IP + 4) {
+            loop_guards.push(
+                tracker
+                    .try_acquire(
+                        loopback,
+                        MAX_CONCURRENT_RPC_CONNS,
+                        MAX_CONCURRENT_RPC_CONNS_PER_IP,
+                    )
+                    .expect("loopback should exceed per-IP cap up to global cap"),
+            );
+        }
+
+        // Dropping one guard from lan_a restores a slot for lan_a.
+        a_guards.pop();
+        assert_eq!(tracker.ip_count(lan_a), MAX_CONCURRENT_RPC_CONNS_PER_IP - 1);
+        let replacement = tracker
+            .try_acquire(
+                lan_a,
+                MAX_CONCURRENT_RPC_CONNS,
+                MAX_CONCURRENT_RPC_CONNS_PER_IP,
+            )
+            .expect("slot should be available after drop");
+        drop(replacement);
+        drop(a_guards);
+        drop(b_guard);
+        drop(loop_guards);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.ip_count(lan_a), 0);
+        assert_eq!(tracker.ip_count(lan_b), 0);
+
+        // Panic unwind while holding ConnSlotGuard must release both global and per-IP counts.
+        let tracker_clone = Arc::clone(&tracker);
+        let panic_ip: IpAddr = "10.20.30.40".parse().unwrap();
+        let guard = tracker_clone
+            .try_acquire(
+                panic_ip,
+                MAX_CONCURRENT_RPC_CONNS,
+                MAX_CONCURRENT_RPC_CONNS_PER_IP,
+            )
+            .unwrap();
+        assert_eq!(tracker.active_count(), 1);
+        assert_eq!(tracker.ip_count(panic_ip), 1);
+        let handle = thread::spawn(move || {
+            let _held = guard;
+            panic!("simulated handler panic");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.ip_count(panic_ip), 0);
+    }
+
+    #[test]
+    fn sec09_miner_rejects_tampered_block_templates_before_hashing() {
+        let miner_hash = [0x42u8; 32];
+        let attacker_hash = [0x99u8; 32];
+        let miner_addr = format_address_bech32m(
+            Network::Devnet,
+            crate::params::ADDR_VERSION_SQISIGN_L1,
+            &miner_hash,
+        );
+
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let (base_block, seed, height) = chain
+            .try_build_block_template_to(crate::params::ADDR_VERSION_SQISIGN_L1, miner_hash)
+            .unwrap();
+        let valid_prev_hex = hex::encode(base_block.header.prev_hash);
+
+        // Sanity check: unmodified template passes verification and decodes the exact payout address.
+        let valid_tpl = build_template_json(&base_block, seed, height, &valid_prev_hex);
+        let verified = verify_block_template(&valid_tpl, &miner_addr).unwrap();
+        assert_eq!(verified.verified_payout_address, miner_addr);
+
+        // Build 4 tampered templates:
+        // (a) Swapped coinbase payout address (with recomputed valid merkle_root).
+        let mut swapped_block = base_block.clone();
+        swapped_block.transactions[0].outputs[0].addr_hash = attacker_hash;
+        swapped_block.header.merkle_root = Block::compute_merkle_root(&swapped_block.transactions);
+        let tpl_swapped = build_template_json(&swapped_block, seed, height, &valid_prev_hex);
+
+        // (b) Extra diverted coinbase output paying attacker alongside miner's BLOCK_REWARD.
+        let mut extra_out_block = base_block.clone();
+        extra_out_block.transactions[0].outputs.push(Output::new(
+            crate::params::ADDR_VERSION_SQISIGN_L1,
+            attacker_hash,
+            10_000,
+        ));
+        extra_out_block.header.merkle_root =
+            Block::compute_merkle_root(&extra_out_block.transactions);
+        let tpl_extra_out = build_template_json(&extra_out_block, seed, height, &valid_prev_hex);
+
+        // (c) Mismatched merkle_root.
+        let mut bad_merkle_block = base_block.clone();
+        bad_merkle_block.header.merkle_root[0] ^= 0xff;
+        let tpl_bad_merkle = build_template_json(&bad_merkle_block, seed, height, &valid_prev_hex);
+
+        // (d) Mismatched prev_hash between JSON and block header.
+        let wrong_prev_hex = hex::encode([0xabu8; 32]);
+        let tpl_bad_prev = build_template_json(&base_block, seed, height, &wrong_prev_hex);
+
+        // (e) Unsupported header version and invalid target_bits fail fast before RandomX init.
+        let mut bad_ver_block = base_block.clone();
+        bad_ver_block.header.version = BLOCK_VERSION.wrapping_add(1);
+        let tpl_bad_ver = build_template_json(&bad_ver_block, seed, height, &valid_prev_hex);
+        assert!(verify_block_template(&tpl_bad_ver, &miner_addr)
+            .unwrap_err()
+            .contains("header version"));
+
+        let mut bad_bits_block = base_block.clone();
+        bad_bits_block.header.target_bits = 0;
+        let tpl_bad_bits = build_template_json(&bad_bits_block, seed, height, &valid_prev_hex);
+        assert!(verify_block_template(&tpl_bad_bits, &miner_addr)
+            .unwrap_err()
+            .contains("invalid target_bits"));
+
+        let cases = [
+            ("swapped_coinbase", tpl_swapped, "payout address mismatch"),
+            ("extra_coinbase_output", tpl_extra_out, "extra outputs"),
+            ("bad_merkle_root", tpl_bad_merkle, "merkle_root mismatch"),
+            ("bad_prev_hash", tpl_bad_prev, "prev_hash mismatch"),
+        ];
+
+        for (label, bad_tpl, expected_substr) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let submit_calls = Arc::new(AtomicUsize::new(0));
+            let submit_calls_srv = Arc::clone(&submit_calls);
+            let tpl_clone = bad_tpl.clone();
+
+            let server = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    if let Some(req) = read_mock_http_rpc_request(&mut s) {
+                        if req.method == "submit_block" {
+                            submit_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let resp = ok_resp(tpl_clone);
+                        let _ = write_http_json(&mut s, "200 OK", None, &resp);
+                    }
+                }
+            });
+
+            let cfg = ContinuousMineConfig {
+                rpc_addr: addr.to_string(),
+                cookie: None,
+                cookie_path: None,
+                reward_address: miner_addr.clone(),
+                threads: 1,
+                full_mem: false,
+                max_blocks: Some(1),
+                poll_interval: Duration::from_millis(200),
+                stats_interval: Duration::from_secs(60),
+                idle: None,
+            };
+            let err = run_continuous_miner(&cfg, Arc::new(AtomicBool::new(false)))
+                .expect_err(&format!("case {label} must reject tampered template"));
+            assert!(
+                err.contains(expected_substr),
+                "case {label}: expected error containing {expected_substr:?}, got: {err}"
+            );
+            assert_eq!(
+                submit_calls.load(Ordering::SeqCst),
+                0,
+                "case {label}: miner must never submit a tampered template"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sec12_watcher_handles_non_ascii_tip_hash_without_panic_or_wedge() {
+        // Unit-test WatcherCancelGuard directly: abnormal exit while !done sets cancel = true.
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let c2 = Arc::clone(&cancel);
+            let d2 = Arc::clone(&done);
+            let h = thread::spawn(move || {
+                let _guard = WatcherCancelGuard::new(c2, d2);
+                panic!("simulated watcher panic");
+            });
+            assert!(h.join().is_err());
+            assert!(
+                cancel.load(Ordering::SeqCst),
+                "WatcherCancelGuard must set cancel=true on abnormal exit while !done"
+            );
+        }
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(true));
+            let guard = WatcherCancelGuard::new(Arc::clone(&cancel), Arc::clone(&done));
+            drop(guard);
+            assert!(
+                !cancel.load(Ordering::SeqCst),
+                "WatcherCancelGuard must not set cancel when done=true"
+            );
+        }
+
+        // Mock-RPC integration test: serve a hard template so `mine_header` stays busy while the
+        // watcher polls `info`, returning non-ASCII `tip_hash` values that slice mid-UTF-8 at byte 12,
+        // followed by a valid new tip hash to trigger a clean stale restart.
+        let miner_hash = [0x33u8; 32];
+        let miner_addr = format_address(crate::params::ADDR_VERSION_SQISIGN_L1, &miner_hash);
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let (mut hard_block, seed, height) = chain
+            .try_build_block_template_to(crate::params::ADDR_VERSION_SQISIGN_L1, miner_hash)
+            .unwrap();
+        // Set very hard target so mining doesn't solve before the watcher polls `info`.
+        hard_block.header.target_bits = 0x1c00ffff;
+        let prev_hex = hex::encode(hard_block.header.prev_hash);
+        let hard_tpl = build_template_json(&hard_block, seed, height, &prev_hex);
+        let new_tip_hex = hex::encode([0x11u8; 32]);
+        assert_ne!(new_tip_hex, prev_hex);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let info_polls = Arc::new(AtomicUsize::new(0));
+        let info_polls_srv = Arc::clone(&info_polls);
+
+        let server = thread::spawn(move || {
+            let mut gbt_calls = 0usize;
+            while let Ok((mut s, _)) = listener.accept() {
+                let Some(req) = read_mock_http_rpc_request(&mut s) else {
+                    continue;
+                };
+                match req.method.as_str() {
+                    "get_block_template" => {
+                        gbt_calls += 1;
+                        if gbt_calls >= 2 {
+                            // Stop cleanly right after observing the stale restart!
+                            stop_srv.store(true, Ordering::SeqCst);
+                        }
+                        let _ = write_http_json(&mut s, "200 OK", None, &ok_resp(hard_tpl.clone()));
+                        if gbt_calls >= 2 {
+                            break;
+                        }
+                    }
+                    "info" => {
+                        let poll = info_polls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tip_hash = match poll {
+                            1 => "aaaaaaaaaaa\u{00e9}".to_string(),
+                            2 => "\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}"
+                                .to_string(),
+                            _ => new_tip_hex.clone(),
+                        };
+                        let _ = write_http_json(
+                            &mut s,
+                            "200 OK",
+                            None,
+                            &ok_resp(serde_json::json!({ "tip_hash": tip_hash })),
+                        );
+                    }
+                    _ => {
+                        let _ = write_http_json(
+                            &mut s,
+                            "200 OK",
+                            None,
+                            &err_resp("unexpected mock RPC method"),
+                        );
+                    }
+                }
+            }
+        });
+
+        let cfg = ContinuousMineConfig {
+            rpc_addr: addr.to_string(),
+            cookie: None,
+            cookie_path: None,
+            reward_address: miner_addr,
+            threads: 1,
+            full_mem: false,
+            max_blocks: None,
+            poll_interval: Duration::from_millis(200),
+            stats_interval: Duration::from_secs(60),
+            idle: None,
+        };
+        let started = Instant::now();
+        let stats = run_continuous_miner(&cfg, stop)
+            .expect("miner must survive non-ASCII tip_hash without panicking or wedging");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "miner took too long ({:?}); watcher may have wedged",
+            started.elapsed()
+        );
+        assert!(
+            info_polls.load(Ordering::SeqCst) >= 3,
+            "expected at least 3 info polls (2 non-ASCII + 1 valid tip change)"
+        );
+        assert!(
+            stats.stale_restarts >= 1,
+            "expected stale restart after valid tip change, got {:?}",
+            stats
+        );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sec08_call_rpc_rejects_oversized_response_without_oom() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_mock_http_rpc_request(&mut s);
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":\"";
+            if s.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            // Stream > MAX_RPC_CLIENT_RESPONSE_BYTES (16 MiB) in 64 KiB chunks.
+            let chunk = vec![b'A'; 64 * 1024];
+            let total_chunks = (MAX_RPC_CLIENT_RESPONSE_BYTES / chunk.len()) + 8;
+            for _ in 0..total_chunks {
+                if s.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err = call_rpc_with_timeout(
+            &addr.to_string(),
+            "info",
+            serde_json::json!({}),
+            None,
+            Some(Duration::from_secs(10)),
+        )
+        .expect_err("oversized >16 MiB RPC response must return an error");
+        assert!(
+            err.contains("exceeds maximum size"),
+            "unexpected error for oversized RPC response: {err}"
+        );
+
+        server.join().unwrap();
     }
 }

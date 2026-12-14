@@ -18,10 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use scruple::chain::{ChainConfig, ChainError, ChainState};
-use scruple::crypto::{
-    address_hash_from_pubkey, format_address_bech32m, parse_address_for_network, sign_message,
-    Hash32, PK_LEN,
-};
+use scruple::crypto::{format_address_bech32m, parse_address_for_network, sign_message, Hash32};
 use scruple::p2p::{start_p2p_with_addr, NodeContext};
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
@@ -844,21 +841,31 @@ fn coin_selection_fit_max_batch_send_multisig_rate_bech32m_and_cli_chunking() {
     let dir = temp_dir("cli_chunk_bump");
     let wallet_path = dir.join("big_wallet.json");
     let mut big_w = sender;
-    // Grow wallet past MAX_ADDR_HASH_FILTER (1,000) to 1,050 valid key records (matching pk -> addr_hash).
-    for i in 1..1_050u32 {
-        let mut fake_pk = [0x42u8; PK_LEN];
-        fake_pk[0] = (i & 0xff) as u8;
-        fake_pk[1] = ((i >> 8) & 0xff) as u8;
-        fake_pk[2] = ((i >> 16) & 0xff) as u8;
-        let h = address_hash_from_pubkey(&fake_pk);
-        big_w.keys.push(scruple::wallet::KeyRecord {
-            index: Some(i * 2 + 100),
-            address: scruple::crypto::format_address(ADDR_VERSION_SQISIGN_L1, &h),
-            addr_hash_hex: hex::encode(h),
-            pubkey_hex: hex::encode(fake_pk),
-            secret_key_hex: big_w.keys[0].secret_key_hex.clone(),
-        });
-    }
+    // Grow wallet past MAX_ADDR_HASH_FILTER (1,000) to 1,005+ real HD-derived key records
+    // (parallelized across available cores so SQIsign keygen stays fast).
+    let indices: Vec<u32> = (1..=1_005u32).map(|i| i * 2 + 100).collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let chunk_size = indices.len().div_ceil(threads);
+    let derived_extra: Vec<scruple::wallet::KeyRecord> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in indices.chunks(chunk_size) {
+            let w_ref = &big_w;
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|&idx| w_ref.derive_key_at(idx).expect("derive HD key"))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    big_w.keys.extend(derived_extra);
     assert!(big_w.keys.len() > 1_000);
     big_w.save(&wallet_path).unwrap();
 

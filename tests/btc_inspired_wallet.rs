@@ -1846,7 +1846,8 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
     fs::write(&path, serde_json::to_vec_pretty(&zero_thresh_json).unwrap()).unwrap();
     assert!(PartialTx::load(&path).is_err());
 
-    // Duplicate valid signature from the SAME cosigner (w1 pasted twice) must only count as 1/2!
+    // Duplicate valid signature from the SAME cosigner (w1 pasted twice) is rejected outright by
+    // PartialTx::validate() (SEC-08), preventing duplicate-entry verification amplification or quorum spoofing.
     let mut dup_sig_tx = PartialTx::new_custom(
         &[u_a],
         vec![Output::new_v1(recipient, 99_900_000)],
@@ -1856,7 +1857,8 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
     assert_eq!(dup_sig_tx.sign_with_wallet(&w1).unwrap(), 1);
     let sig_w1: PartialSig = dup_sig_tx.signatures[0].clone();
     dup_sig_tx.signatures.push(sig_w1);
-    assert_eq!(dup_sig_tx.signature_progress().unwrap()[0].1, 1);
+    assert!(dup_sig_tx.validate().is_err());
+    assert!(dup_sig_tx.signature_progress().is_err());
     assert!(dup_sig_tx.finalize().is_err());
 
     let _ = fs::remove_file(&path);

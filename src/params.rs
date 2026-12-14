@@ -86,6 +86,8 @@ pub const MAINNET_DNS_SEEDS: &[&str] = &[
     "seed1.scruple.money:18333",
     "seed2.scruple.money:18333",
     "seed3.scruple.money:18333",
+    // TODO(SEC-21): migrate this VPS provider hostname to a project-controlled
+    // `seed4.scruple.money:18333` DNS record once provisioned.
     "vm-2294.lnvps.cloud:18333",
 ];
 

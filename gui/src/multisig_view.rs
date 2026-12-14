@@ -1214,6 +1214,9 @@ impl ScrupleApp {
                 .wizard
                 .submit_pasted_device_code(&raw, Some(ui.ctx().clone()))
             {
+                Ok(lbl) if lbl == crate::multisig::PHONE_FETCH_PENDING_LABEL => {
+                    self.set_ok("Fetching pairing response from your phone over Wi-Fi\u{2026}")
+                }
                 Ok(lbl) => self.set_ok(format!("Verified and paired '{lbl}'!")),
                 Err(e) => self.multisig.wizard.pair_error = Some(e),
             }

@@ -1162,7 +1162,7 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
     for p_path in [&p1_path, &p2_path] {
         for wp in [&w1, &w2] {
             let s = Command::new(bin)
-                .args(["multisig", "sign", "--in"])
+                .args(["multisig", "sign", "--yes", "--in"])
                 .arg(p_path)
                 .arg("--wallet")
                 .arg(wp)
@@ -1175,7 +1175,7 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
             );
         }
         let f = Command::new(bin)
-            .args(["multisig", "finalize", "--in"])
+            .args(["multisig", "finalize", "--yes", "--in"])
             .arg(p_path)
             .args(["--broadcast", "--rpc", &rpc_str, "--data-dir"])
             .arg(&data_dir)

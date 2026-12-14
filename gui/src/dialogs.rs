@@ -13,6 +13,7 @@ use scruple::wallet::DEFAULT_GAP_LIMIT;
 
 use crate::byoe::{ByoeWizardState, EntropySource, TARGET_ENTROPY_BITS};
 use crate::explorer;
+use crate::fees::is_high_fee;
 use crate::icons::Icon;
 use crate::snapshot::HistoryKind;
 use crate::theme::{font_bold, font_semibold, Palette};
@@ -267,6 +268,56 @@ pub(crate) fn render_byoe_entropy_selector(
     status
 }
 
+/// SEC-11: error shown if the user tries to proceed with a blank passphrase unacknowledged.
+pub(crate) const UNENCRYPTED_ACK_REQUIRED: &str =
+    "Enter a passphrase, or tick the box acknowledging the wallet will be stored unencrypted.";
+
+/// SEC-11: a wallet may be created/recovered only with a passphrase, or with a blank one that
+/// the user has explicitly acknowledged will leave the keys unencrypted on disk.
+pub(crate) fn blank_passphrase_ack_ok(passphrase: &str, ack_unencrypted: bool) -> bool {
+    !passphrase.is_empty() || ack_unencrypted
+}
+
+/// SEC-11: prominent warning + explicit acknowledgment checkbox for blank passphrases.
+fn render_unencrypted_ack(ui: &mut egui::Ui, p: &Palette, passphrase: &str, ack: &mut bool) {
+    if !passphrase.is_empty() {
+        *ack = false;
+        return;
+    }
+    ui.add_space(10.0);
+    egui::Frame::new()
+        .fill(p.tint(p.warning))
+        .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "No passphrase: your private keys and recovery seed will be stored UNENCRYPTED on disk. Anyone (or any malware) able to read the wallet file can steal your funds.",
+                )
+                .font(FontId::new(12.0, font_semibold()))
+                .color(p.warning),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                ack,
+                "I understand and want to store this wallet without encryption",
+            );
+        });
+}
+
+/// SEC-32: render a full Bech32m address in 4-character groups for side-by-side verification
+/// (e.g. `xsl1 qpzr y9x8 …`). Every character of the address is preserved.
+pub(crate) fn group_address_for_display(addr: &str) -> String {
+    let chars: Vec<char> = addr.trim().chars().collect();
+    chars
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl ScrupleApp {
     pub(crate) fn render_dialogs(
         &mut self,
@@ -365,6 +416,7 @@ impl ScrupleApp {
                 passphrase,
                 confirm,
                 byoe,
+                ack_unencrypted,
                 error,
             } => {
                 egui::Grid::new("create_wallet_grid")
@@ -414,6 +466,9 @@ impl ScrupleApp {
                     ui.label(RichText::new(e.as_str()).color(p.danger));
                 }
 
+                render_unencrypted_ack(ui, p, passphrase, ack_unencrypted);
+                let pass_ok = blank_passphrase_ack_ok(passphrase, *ack_unencrypted);
+
                 ui.add_space(16.0);
                 hairline(ui, p);
                 ui.add_space(12.0);
@@ -425,13 +480,15 @@ impl ScrupleApp {
                         "Create Wallet",
                         Some(Icon::Plus),
                         ButtonTone::Primary,
-                        status.ready,
+                        status.ready && pass_ok,
                         false,
                     )
                     .clicked()
                     {
                         if passphrase != confirm {
                             *error = Some("Passphrases do not match.".into());
+                        } else if !blank_passphrase_ack_ok(passphrase, *ack_unencrypted) {
+                            *error = Some(UNENCRYPTED_ACK_REQUIRED.into());
                         } else {
                             let pass = if passphrase.is_empty() {
                                 None
@@ -833,6 +890,7 @@ impl ScrupleApp {
                 mnemonic,
                 passphrase,
                 confirm,
+                ack_unencrypted,
                 error,
             } => {
                 egui::Grid::new("import_wallet_grid")
@@ -884,6 +942,9 @@ impl ScrupleApp {
                     ui.label(RichText::new(e.as_str()).color(p.danger));
                 }
 
+                render_unencrypted_ack(ui, p, passphrase, ack_unencrypted);
+                let pass_ok = blank_passphrase_ack_ok(passphrase, *ack_unencrypted);
+
                 ui.add_space(16.0);
                 hairline(ui, p);
                 ui.add_space(12.0);
@@ -895,13 +956,15 @@ impl ScrupleApp {
                         "Recover & Rescan UTXOs",
                         Some(Icon::Import),
                         ButtonTone::Primary,
-                        true,
+                        pass_ok,
                         false,
                     )
                     .clicked()
                     {
                         if passphrase != confirm {
                             *error = Some("Passphrases do not match.".into());
+                        } else if !blank_passphrase_ack_ok(passphrase, *ack_unencrypted) {
+                            *error = Some(UNENCRYPTED_ACK_REQUIRED.into());
                         } else {
                             let pass = if passphrase.is_empty() {
                                 None
@@ -1161,7 +1224,6 @@ impl ScrupleApp {
                 };
 
                 let rows = [
-                    ("Pay To", short(to, 18)),
                     ("Address Type", addr_kind.into()),
                     ("Send Amount", fmt_xsl_sym(preview.send_amount)),
                     (
@@ -1194,7 +1256,27 @@ impl ScrupleApp {
                     ),
                 ];
 
-                let mut open_url: Option<String> = None;
+                // SEC-32: show the FULL recipient address (grouped for readability) so the user
+                // can verify every character; no implicit external-browser link on click.
+                let grouped_to = group_address_for_display(to);
+                inset_well(ui, p, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(
+                        RichText::new("Pay To — verify every character")
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(p.text_secondary),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(grouped_to.as_str())
+                                .font(FontId::new(13.0, FontFamily::Monospace))
+                                .color(p.text_primary),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+
                 inset_well(ui, p, |ui| {
                     ui.spacing_mut().item_spacing.y = 7.0;
                     for (i, (k, v)) in rows.iter().enumerate() {
@@ -1206,41 +1288,20 @@ impl ScrupleApp {
                                     .color(p.text_secondary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if i == 0 {
-                                    let url = explorer::address_url(to);
-                                    let tip = explorer::explorer_tooltip(
-                                        "recipient address",
-                                        &url,
-                                        self.network,
-                                    );
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        v,
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.text_primary,
-                                        &tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(url);
-                                    }
-                                } else {
-                                    scruple_label(
-                                        ui,
-                                        p,
-                                        v,
-                                        FontId::new(
-                                            if is_total { 13.5 } else { 12.0 },
-                                            if is_total {
-                                                font_bold()
-                                            } else {
-                                                FontFamily::Monospace
-                                            },
-                                        ),
-                                        if i == 2 { p.success } else { p.text_primary },
-                                    );
-                                }
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    v,
+                                    FontId::new(
+                                        if is_total { 13.5 } else { 12.0 },
+                                        if is_total {
+                                            font_bold()
+                                        } else {
+                                            FontFamily::Monospace
+                                        },
+                                    ),
+                                    if i == 1 { p.success } else { p.text_primary },
+                                );
                             });
                         });
                         if i + 1 < rows.len() {
@@ -1248,8 +1309,27 @@ impl ScrupleApp {
                         }
                     }
                 });
-                if let Some(url) = open_url {
-                    self.open_explorer_url(&url);
+
+                // SEC-18: prominent banner when the fee is unusually large for this send.
+                if is_high_fee(preview.fee, preview.send_amount) {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(p.tint(p.danger))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.danger)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "High fee warning: this transaction pays {} in fees ({:.2} gr/B), which is more than 5% of the amount sent or above 0.01 {TICKER}. Double-check the fee rate before signing.",
+                                    fmt_xsl_sym(preview.fee),
+                                    preview.effective_fee_rate,
+                                ))
+                                .font(FontId::new(12.0, font_semibold()))
+                                .color(p.danger),
+                            );
+                        });
                 }
 
                 ui.add_space(12.0);
@@ -1821,5 +1901,29 @@ impl ScrupleApp {
         } else {
             Some(dialog)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sec11_blank_passphrase_requires_explicit_ack() {
+        assert!(!blank_passphrase_ack_ok("", false));
+        assert!(blank_passphrase_ack_ok("", true));
+        assert!(blank_passphrase_ack_ok("hunter2", false));
+        assert!(blank_passphrase_ack_ok("hunter2", true));
+    }
+
+    #[test]
+    fn sec32_full_address_grouping_preserves_every_character() {
+        let addr = "xsl1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6m";
+        let grouped = group_address_for_display(addr);
+        assert_eq!(grouped.replace(' ', ""), addr);
+        assert!(grouped.starts_with("xsl1 qpzr y9x8 "));
+        assert!(grouped.split(' ').all(|g| g.chars().count() <= 4));
+        assert_eq!(group_address_for_display("  abc  "), "abc");
+        assert_eq!(group_address_for_display(""), "");
     }
 }

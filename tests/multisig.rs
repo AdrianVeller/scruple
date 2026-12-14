@@ -981,7 +981,7 @@ fn multisig_cli_end_to_end_smoke_test() {
 
     // 6. Cosigner 1 signs offline.
     let sign1 = Command::new(bin)
-        .args(["multisig", "sign", "--in"])
+        .args(["multisig", "sign", "--yes", "--in"])
         .arg(&partial_path)
         .arg("--wallet")
         .arg(&w1_path)
@@ -1011,7 +1011,7 @@ fn multisig_cli_end_to_end_smoke_test() {
 
     // 7. Cosigner 3 signs offline (in-place update, omitting --out).
     let sign2 = Command::new(bin)
-        .args(["multisig", "sign", "--in"])
+        .args(["multisig", "sign", "--yes", "--in"])
         .arg(&partial_path)
         .arg("--wallet")
         .arg(&w3_path)
@@ -1029,9 +1029,9 @@ fn multisig_cli_end_to_end_smoke_test() {
     );
     assert!(sign2_stdout.contains("2/2"), "{sign2_stdout}");
 
-    // 8. Finalize & broadcast via `scruple multisig finalize --broadcast`.
+    // 8. Finalize & broadcast via `scruple multisig finalize --broadcast --yes`.
     let fin_out = Command::new(bin)
-        .args(["multisig", "finalize", "--in"])
+        .args(["multisig", "finalize", "--yes", "--in"])
         .arg(&partial_path)
         .args(["--broadcast", "--rpc", &rpc_str, "--data-dir"])
         .arg(&data_dir)
@@ -1574,4 +1574,244 @@ fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
     assert_eq!(extended.backup_reserve_size(), 0);
     // Index 9 matches the paper backup's 10th key!
     assert!(extended.descriptor_at(9).is_ok());
+}
+
+/// SEC-05 CLI regression test:
+/// - `multisig show` prints full Bech32m inputs/outputs, `[vault change]` vs `[external]`, fee/rate,
+///   signature progress, and a loud high-fee warning when fee > 5% of spend or > 0.01 XSL.
+/// - `multisig sign` and `multisig finalize --broadcast` print the full inspection summary and
+///   refuse to sign/broadcast non-interactively without `--yes`, then succeed cleanly with `--yes`.
+#[test]
+fn sec05_cli_multisig_show_sign_and_finalize_confirmation_safety() {
+    use scruple::crypto::format_address_bech32m;
+    use scruple::params::ADDR_VERSION_SQISIGN_L1;
+
+    let bin = env!("CARGO_BIN_EXE_scruple");
+    let dir = temp_dir("sec05_cli_safety");
+    let data_dir = dir.join("node");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let (w1, _) = Wallet::create_new();
+    let (w2, _) = Wallet::create_new();
+    let (recip, _) = Wallet::create_new();
+    let w1_path = dir.join("w1.json");
+    let w2_path = dir.join("w2.json");
+    w1.save(&w1_path).unwrap();
+    w2.save(&w2_path).unwrap();
+
+    let desc = MultisigDescriptor::from_hex(
+        2,
+        &[w1.keys[0].pubkey_hex.clone(), w2.keys[0].pubkey_hex.clone()],
+    )
+    .unwrap();
+    let vault_hash = desc.addr_hash().unwrap();
+    let recip_hash = recip.keys[0].addr_hash().unwrap();
+    let recip_bech32m =
+        format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &recip_hash);
+    let vault_bech32m = format_address_bech32m(
+        Network::Devnet,
+        ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        &vault_hash,
+    );
+
+    // Boot a devnet node and mine mature coins to the 2-of-2 vault.
+    let params = NetworkParams::for_network(Network::Devnet);
+    let mut chain = ChainState::new_in_memory(params);
+    let mut pow = RandomXEngine::new();
+    for _ in 0..3 {
+        chain
+            .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, vault_hash, &mut pow)
+            .unwrap();
+    }
+    let vault_utxos = chain.utxos_for_addresses(&[vault_hash]);
+    let mature_utxo = vault_utxos
+        .iter()
+        .find(|(op, _)| op.height == 1)
+        .cloned()
+        .expect("mature vault UTXO at height 1");
+
+    let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+    let (rpc_sock, _cookie) =
+        start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &data_dir).unwrap();
+    let rpc_str = rpc_sock.to_string();
+
+    // 1. Build a normal PartialTx (0.4 XSL to external recipient, ~0.5999 XSL vault change, 10k gr fee)
+    //    and a high-fee PartialTx (0.05 XSL fee > 0.01 XSL and > 5% of spend).
+    let partial = PartialTx::propose(
+        desc.clone(),
+        std::slice::from_ref(&mature_utxo),
+        ADDR_VERSION_SQISIGN_L1,
+        recip_hash,
+        40_000_000,
+        10_000,
+    )
+    .unwrap();
+    let partial_path = dir.join("normal.partial.json");
+    partial.save(&partial_path).unwrap();
+
+    let high_fee_partial = PartialTx::propose(
+        desc,
+        std::slice::from_ref(&mature_utxo),
+        ADDR_VERSION_SQISIGN_L1,
+        recip_hash,
+        40_000_000,
+        5_000_000,
+    )
+    .unwrap();
+    let high_fee_path = dir.join("high_fee.partial.json");
+    high_fee_partial.save(&high_fee_path).unwrap();
+
+    // 2. `scruple multisig show` prints Bech32m addresses, [external], [vault change], fee/rate, progress.
+    let show_out = Command::new(bin)
+        .args(["multisig", "show", "--network", "devnet", "--in"])
+        .arg(&partial_path)
+        .output()
+        .expect("spawn multisig show");
+    assert!(
+        show_out.status.success(),
+        "multisig show failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_stdout = String::from_utf8_lossy(&show_out.stdout);
+    assert!(show_stdout.contains(&recip_bech32m), "{show_stdout}");
+    assert!(show_stdout.contains(&vault_bech32m), "{show_stdout}");
+    assert!(show_stdout.contains("[external]"), "{show_stdout}");
+    assert!(show_stdout.contains("[vault change]"), "{show_stdout}");
+    assert!(show_stdout.contains("10000 grains"), "{show_stdout}");
+    assert!(show_stdout.contains("gr/B"), "{show_stdout}");
+    assert!(show_stdout.contains("0/2 signatures"), "{show_stdout}");
+    assert!(!show_stdout.contains("HIGH FEE"), "{show_stdout}");
+
+    // High-fee `multisig show` MUST emit loud HIGH FEE warning.
+    let show_hi = Command::new(bin)
+        .args(["multisig", "show", "--network", "devnet", "--in"])
+        .arg(&high_fee_path)
+        .output()
+        .expect("spawn multisig show high fee");
+    assert!(show_hi.status.success());
+    let show_hi_stdout = String::from_utf8_lossy(&show_hi.stdout);
+    assert!(show_hi_stdout.contains("HIGH FEE"), "{show_hi_stdout}");
+    assert!(
+        show_hi_stdout.contains("5000000 grains"),
+        "{show_hi_stdout}"
+    );
+
+    // 3. `multisig sign` WITHOUT `--yes` on non-interactive stdin MUST refuse, still print the full
+    //    Bech32m inspection summary, and leave the PartialTx file untouched (0 signatures).
+    let sign_refused = Command::new(bin)
+        .args(["multisig", "sign", "--network", "devnet", "--in"])
+        .arg(&partial_path)
+        .arg("--wallet")
+        .arg(&w1_path)
+        .output()
+        .expect("spawn multisig sign without --yes");
+    assert!(
+        !sign_refused.status.success(),
+        "non-interactive multisig sign without --yes must fail"
+    );
+    let sign_refused_stdout = String::from_utf8_lossy(&sign_refused.stdout);
+    let sign_refused_stderr = String::from_utf8_lossy(&sign_refused.stderr);
+    assert!(
+        sign_refused_stdout.contains(&recip_bech32m)
+            && sign_refused_stdout.contains("10000 grains")
+            && sign_refused_stdout.contains("[external]"),
+        "stdout must show inspection summary before refusal: {sign_refused_stdout}"
+    );
+    assert!(
+        sign_refused_stderr.contains("non-interactive") && sign_refused_stderr.contains("--yes"),
+        "stderr must explain --yes requirement: {sign_refused_stderr}"
+    );
+    assert!(
+        PartialTx::load(&partial_path)
+            .unwrap()
+            .signatures
+            .is_empty(),
+        "refused sign must not modify PartialTx on disk"
+    );
+
+    // 4. `multisig sign --yes` prints full summary and signs cleanly for both w1 and w2.
+    for wp in [&w1_path, &w2_path] {
+        let s = Command::new(bin)
+            .args(["multisig", "sign", "--yes", "--network", "devnet", "--in"])
+            .arg(&partial_path)
+            .arg("--wallet")
+            .arg(wp)
+            .output()
+            .expect("spawn multisig sign --yes");
+        assert!(
+            s.status.success(),
+            "multisig sign --yes failed: {}",
+            String::from_utf8_lossy(&s.stderr)
+        );
+        let s_stdout = String::from_utf8_lossy(&s.stdout);
+        assert!(s_stdout.contains(&recip_bech32m), "{s_stdout}");
+        assert!(s_stdout.contains("10000 grains"), "{s_stdout}");
+    }
+    assert_eq!(PartialTx::load(&partial_path).unwrap().signatures.len(), 2);
+
+    // 5. `multisig finalize --broadcast` WITHOUT `--yes` MUST refuse non-interactively, print full
+    //    summary, and NOT broadcast to mempool.
+    let fin_refused = Command::new(bin)
+        .args([
+            "multisig",
+            "finalize",
+            "--broadcast",
+            "--network",
+            "devnet",
+            "--in",
+        ])
+        .arg(&partial_path)
+        .args(["--rpc", &rpc_str, "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("spawn finalize --broadcast without --yes");
+    assert!(
+        !fin_refused.status.success(),
+        "non-interactive finalize --broadcast without --yes must fail"
+    );
+    let fin_refused_stdout = String::from_utf8_lossy(&fin_refused.stdout);
+    let fin_refused_stderr = String::from_utf8_lossy(&fin_refused.stderr);
+    assert!(
+        fin_refused_stdout.contains(&recip_bech32m)
+            && fin_refused_stdout.contains("10000 grains")
+            && fin_refused_stdout.contains("2/2 signatures"),
+        "finalize --broadcast must print inspection summary before refusal: {fin_refused_stdout}"
+    );
+    assert!(
+        fin_refused_stderr.contains("non-interactive") && fin_refused_stderr.contains("--yes"),
+        "stderr must explain --yes requirement: {fin_refused_stderr}"
+    );
+    assert_eq!(
+        ctx.chain.lock().unwrap().mempool_len(),
+        0,
+        "refused finalize --broadcast must not submit tx"
+    );
+
+    // 6. `multisig finalize --broadcast --yes` prints full summary and broadcasts cleanly!
+    let fin_ok = Command::new(bin)
+        .args([
+            "multisig",
+            "finalize",
+            "--broadcast",
+            "--yes",
+            "--network",
+            "devnet",
+            "--in",
+        ])
+        .arg(&partial_path)
+        .args(["--rpc", &rpc_str, "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("spawn finalize --broadcast --yes");
+    assert!(
+        fin_ok.status.success(),
+        "finalize --broadcast --yes failed: {}",
+        String::from_utf8_lossy(&fin_ok.stderr)
+    );
+    let fin_ok_stdout = String::from_utf8_lossy(&fin_ok.stdout);
+    assert!(fin_ok_stdout.contains(&recip_bech32m), "{fin_ok_stdout}");
+    assert_eq!(ctx.chain.lock().unwrap().mempool_len(), 1);
+
+    ctx.shutdown();
+    let _ = fs::remove_dir_all(&dir);
 }

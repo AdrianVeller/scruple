@@ -50,6 +50,39 @@ pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize)
     }
 }
 
+impl ScrupleApp {
+    pub(crate) fn render_idle_mining_controls(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.checkbox(
+            &mut self.miner_idle_only,
+            "Mine only with idle CPU (scale threads down as other apps get busy)",
+        );
+        if !self.miner_idle_only {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Zero threads at")
+                    .font(FontId::new(12.5, font_semibold()))
+                    .color(p.text_secondary),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.miner_idle_max_load, 1..=100)
+                    .integer()
+                    .suffix("% other CPU use"),
+            );
+        });
+        if !scruple::idle::idle_detection_supported() {
+            ui.label(
+                RichText::new(
+                    "Load detection is not available on this system; mining will not pause.",
+                )
+                .font(FontId::new(11.5, font_semibold()))
+                .color(p.text_secondary),
+            );
+        }
+    }
+}
+
 pub(crate) fn fmt_duration_compact(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -251,7 +284,7 @@ impl ScrupleApp {
                                 if *enc {
                                     format!("{} (encrypted)", short(name, 12))
                                 } else {
-                                    short(name, 14)
+                                    format!("{} (unencrypted)", short(name, 10))
                                 }
                             }
                             None => "Select wallet to unlock…".to_string(),
@@ -279,7 +312,7 @@ impl ScrupleApp {
                                             format!("{} [locked]", short(&w.name, 14))
                                         }
                                     } else {
-                                        short(&w.name, 16)
+                                        format!("{} [unencrypted]", short(&w.name, 12))
                                     };
                                     if ui.selectable_label(is_open, entry_lbl).clicked() && !is_open {
                                         to_open = Some(i);
@@ -1017,6 +1050,23 @@ impl ScrupleApp {
                                             pill_badge(ui, p, wname, p.accent);
                                             if *enc {
                                                 pill_badge(ui, p, "Encrypted", p.info);
+                                            } else if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Unencrypted \u{2014} Encrypt now",
+                                                Some(Icon::Lock),
+                                                Some(p.warning),
+                                            )
+                                            .on_hover_text(
+                                                "This wallet file is stored WITHOUT a passphrase: anyone who can read the file can spend your funds. Click to encrypt it with Argon2id + ChaCha20-Poly1305.",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.dialog = Some(Dialog::Encrypt {
+                                                    passphrase: String::new(),
+                                                    confirm: String::new(),
+                                                    error: None,
+                                                });
                                             }
                                         }
                                         if snap.unconfirmed_in_grains > 0 {
@@ -4644,11 +4694,9 @@ impl ScrupleApp {
                             }
                             _ => {
                                 if small_pill_button(ui, p, "Unban", None, Some(p.danger)).clicked()
+                                    && self.ctx.unban_key(&b.ip)
                                 {
-                                    if let Ok(ip) = b.ip.parse() {
-                                        self.ctx.unban_ip(ip);
-                                        self.set_ok(format!("Unbanned {}", b.ip));
-                                    }
+                                    self.set_ok(format!("Unbanned {}", b.ip));
                                 }
                             }
                         },

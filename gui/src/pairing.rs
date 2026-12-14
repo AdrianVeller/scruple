@@ -1,20 +1,23 @@
 //! Ephemeral private-LAN HTTP listener for 1-tap Phone -> PC pairing response delivery (`xslms1:r:`).
 //!
 //! Security properties:
-//! - Only advertises RFC 1918 private IPv4 addresses (`10/8`, `172.16/12`, `192.168/16`) on
-//!   ephemeral ports `>= 1024` at path `/pair`.
-//! - Strictly caps request size (headers <= 2048 B, body <= 2048 B), 2-second I/O timeouts,
-//!   and per-session request budget (rate-limited).
+//! - Only binds/advertises RFC 1918 private IPv4 addresses (`10/8`, `172.16/12`, `192.168/16`)
+//!   on the default LAN pairing port `18334` ([`DEFAULT_LAN_PAIR_PORT`]), falling back to an
+//!   OS-assigned ephemeral port (`>= 1024`) if busy, at path `/pair`.
+//! - Strictly caps request size (headers <= 2048 B, body <= 2 MB), enforces a 5-second overall
+//!   I/O deadline per connection ([`IO_TIMEOUT`]) using 250 ms read slices that also observe the
+//!   cancellation flag, and a per-session request budget (rate-limited).
 //! - Runs full cryptographic verification (`tag`, `network`, `session_id`,
 //!   `validate_public_key_curve`, SQIsign Proof-of-Possession signature, and duplicate-key check)
 //!   before accepting a response.
-//! - Closes the listening socket immediately on valid match, cancel, step exit, or `Drop`.
+//! - Closes the listening socket immediately on valid match, cancel, step exit, or `Drop`;
+//!   `Drop` never blocks the UI thread for more than ~400 ms.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,7 +30,14 @@ use scruple::params::Network;
 const MAX_HEADER_BYTES: usize = 2048;
 /// Bounded body cap for `POST /pair` (supports v2 rotating keypool responses up to ~15,000 keys).
 const MAX_BODY_BYTES: usize = 2_000_000;
+/// Overall per-connection I/O deadline (strict; not a per-read idle timeout).
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Every blocking socket read/write wakes at least this often to re-check the cancellation
+/// flag and the overall deadline.
+const IO_SLICE: Duration = Duration::from_millis(250);
+/// Upper bound on how long `shutdown()`/`Drop` waits for a background thread before detaching
+/// it, so closing a dialog never blocks the UI thread for seconds.
+const DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_REQUESTS_PER_SESSION: usize = 32;
 /// Predictable default LAN pairing port (adjacent to Scruple RPC 18332 / P2P 18333) so users
 /// who opt into LAN fast-pair on firewalled hosts only need one narrow LAN rule; falls back to
@@ -69,8 +79,9 @@ pub struct LanPairingServer {
 }
 
 impl LanPairingServer {
-    /// Start an ephemeral LAN listener on `0.0.0.0:0` if a private RFC 1918 IPv4 address is
-    /// available. Returns `Ok(None)` cleanly if no private LAN IPv4 is found (caller omits
+    /// Start a LAN listener on this host's private RFC 1918 IPv4 address, preferring the
+    /// default port `18334` and falling back to an OS-assigned ephemeral port if busy.
+    /// Returns `Ok(None)` cleanly if no private LAN IPv4 is found (caller omits
     /// `callback_url` and stays QR/paste-only).
     pub fn start_lan(
         network: Network,
@@ -162,6 +173,7 @@ impl LanPairingServer {
                                 &session_id,
                                 &initiator_pubkey,
                                 &existing_set,
+                                &stop_bg,
                             ) {
                                 Ok(resp) => {
                                     if let Ok(mut slot) = received_bg.lock() {
@@ -228,10 +240,13 @@ impl LanPairingServer {
     }
 
     /// Signal the background listener to stop and close its socket promptly.
+    ///
+    /// Waits at most [`DROP_JOIN_TIMEOUT`] for the listener thread (which observes `stop`
+    /// within one [`IO_SLICE`]); if it is still busy it is detached rather than blocking.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            join_bounded(h, DROP_JOIN_TIMEOUT);
         }
     }
 }
@@ -242,46 +257,179 @@ impl Drop for LanPairingServer {
     }
 }
 
+/// Join `handle` if it finishes within `timeout`; otherwise detach it. Returns `true` if joined.
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+    true
+}
+
+/// Outcome of one deadline-bounded read.
+enum SliceRead {
+    Data(usize),
+    Eof,
+    TimedOut,
+    Cancelled,
+    Failed(std::io::Error),
+}
+
+/// Read into `buf`, waking every [`IO_SLICE`] to check `stop` and the overall `deadline`, so a
+/// slow-dripping peer can never hold the connection past `deadline` (+ one slice at most).
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> SliceRead {
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return SliceRead::Cancelled;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return SliceRead::TimedOut;
+        }
+        let slice = (deadline - now).clamp(Duration::from_millis(1), IO_SLICE);
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(buf) {
+            Ok(0) => return SliceRead::Eof,
+            Ok(n) => return SliceRead::Data(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return SliceRead::Failed(e),
+        }
+    }
+}
+
+/// `write_all` bounded by an overall `deadline` (checked every [`IO_SLICE`]) and `stop`.
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<()> {
+    let mut off = 0usize;
+    while off < data.len() {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled"));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "write deadline exceeded",
+            ));
+        }
+        let slice = (deadline - now).clamp(Duration::from_millis(1), IO_SLICE);
+        let _ = stream.set_write_timeout(Some(slice));
+        match stream.write(&data[off..]) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "socket closed")),
+            Ok(n) => off += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    stream.flush()
+}
+
 fn write_http_response(
-    mut stream: TcpStream,
+    stream: TcpStream,
     status: u16,
     reason: &str,
     body: &str,
 ) -> std::io::Result<()> {
+    write_http_response_until(
+        stream,
+        status,
+        reason,
+        body,
+        Instant::now() + IO_TIMEOUT,
+        None,
+    )
+}
+
+fn write_http_response_until(
+    mut stream: TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<()> {
+    let _ = stream.set_nonblocking(false);
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    write_all_with_deadline(&mut stream, resp.as_bytes(), deadline, stop)
 }
 
 fn handle_pair_connection(
+    stream: TcpStream,
+    expected_network: Network,
+    expected_session_id: &[u8; 8],
+    initiator_pubkey: &[u8; PK_LEN],
+    existing_pubkeys: &HashSet<[u8; PK_LEN]>,
+    stop: &AtomicBool,
+) -> Result<PairingResponse, String> {
+    handle_pair_connection_with_timeout(
+        stream,
+        expected_network,
+        expected_session_id,
+        initiator_pubkey,
+        existing_pubkeys,
+        stop,
+        IO_TIMEOUT,
+    )
+}
+
+fn handle_pair_connection_with_timeout(
     mut stream: TcpStream,
     expected_network: Network,
     expected_session_id: &[u8; 8],
     initiator_pubkey: &[u8; PK_LEN],
     existing_pubkeys: &HashSet<[u8; PK_LEN]>,
+    stop: &AtomicBool,
+    io_timeout: Duration,
 ) -> Result<PairingResponse, String> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_SLICE));
 
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let deadline = Instant::now() + io_timeout;
     let mut raw = Vec::with_capacity(512);
     let mut buf = [0u8; 4096];
     let header_end = loop {
-        if Instant::now() >= deadline {
-            let _ = write_http_response(stream, 408, "Request Timeout", "timeout");
-            return Err("LAN pairing request timed out".into());
-        }
-        let n = match stream.read(&mut buf) {
-            Ok(0) => {
+        let n = match read_with_deadline(&mut stream, &mut buf, deadline, Some(stop)) {
+            SliceRead::Data(n) => n,
+            SliceRead::Eof => {
                 let _ = write_http_response(stream, 400, "Bad Request", "empty request");
                 return Err("empty LAN pairing request".into());
             }
-            Ok(n) => n,
-            Err(_) => {
+            SliceRead::TimedOut => {
+                let _ = write_http_response(stream, 408, "Request Timeout", "timeout");
+                return Err("LAN pairing request timed out".into());
+            }
+            SliceRead::Cancelled => return Err("LAN pairing cancelled".into()),
+            SliceRead::Failed(_) => {
                 let _ = write_http_response(stream, 408, "Request Timeout", "read timeout");
                 return Err("LAN pairing read timed out".into());
             }
@@ -361,18 +509,19 @@ fn handle_pair_connection(
         body.truncate(body_len);
     }
     while body.len() < body_len {
-        if Instant::now() >= deadline {
-            let _ = write_http_response(stream, 408, "Request Timeout", "body timeout");
-            return Err("LAN pairing body timed out".into());
-        }
         let want = (body_len - body.len()).min(buf.len());
-        let n = match stream.read(&mut buf[..want]) {
-            Ok(0) => {
+        let n = match read_with_deadline(&mut stream, &mut buf[..want], deadline, Some(stop)) {
+            SliceRead::Data(n) => n,
+            SliceRead::Eof => {
                 let _ = write_http_response(stream, 400, "Bad Request", "truncated body");
                 return Err("truncated pairing body".into());
             }
-            Ok(n) => n,
-            Err(_) => {
+            SliceRead::TimedOut => {
+                let _ = write_http_response(stream, 408, "Request Timeout", "body timeout");
+                return Err("LAN pairing body timed out".into());
+            }
+            SliceRead::Cancelled => return Err("LAN pairing cancelled".into()),
+            SliceRead::Failed(_) => {
                 let _ = write_http_response(stream, 408, "Request Timeout", "body read timeout");
                 return Err("LAN pairing body timed out".into());
             }
@@ -489,10 +638,18 @@ impl LanVaultSyncServer {
                                 continue;
                             }
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                            let conn_deadline = Instant::now() + IO_TIMEOUT;
                             let mut buf = [0u8; 1024];
-                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let n = match read_with_deadline(
+                                &mut stream,
+                                &mut buf,
+                                conn_deadline,
+                                Some(&stop_bg),
+                            ) {
+                                SliceRead::Data(n) => n,
+                                SliceRead::Cancelled => break,
+                                SliceRead::Eof | SliceRead::TimedOut | SliceRead::Failed(_) => 0,
+                            };
                             if n == 0 {
                                 bad_requests += 1;
                                 continue;
@@ -503,8 +660,15 @@ impl LanVaultSyncServer {
                             let method = parts.next().unwrap_or("");
                             let path = parts.next().unwrap_or("");
                             if method == "GET" && path.eq_ignore_ascii_case(&expected_path) {
-                                if write_http_response(stream, 200, "OK", &final_vault_encoded)
-                                    .is_ok()
+                                if write_http_response_until(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    &final_vault_encoded,
+                                    conn_deadline,
+                                    Some(&stop_bg),
+                                )
+                                .is_ok()
                                 {
                                     served_bg.fetch_add(1, Ordering::Relaxed);
                                     if let Some(ctx) = &repaint_ctx {
@@ -544,7 +708,7 @@ impl LanVaultSyncServer {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            join_bounded(h, DROP_JOIN_TIMEOUT);
         }
     }
 }
@@ -555,32 +719,89 @@ impl Drop for LanVaultSyncServer {
     }
 }
 
-/// Outbound HTTP `GET /response?session=<16hex>` to a phone's ephemeral LAN pairing server.
-/// Uses an **outbound** TCP connection from PC -> Phone so zero PC firewall rules are needed.
-pub fn fetch_response_from_phone(ptr: &LanHandoffPointer) -> Result<String, String> {
-    if !is_rfc1918_ipv4(ptr.ip) || ptr.port < 1024 {
-        return Err("Refusing to connect to non-private-LAN phone address".into());
-    }
-    fetch_response_from_addr(SocketAddr::from((ptr.ip, ptr.port)), &ptr.session_id)
+/// Background worker performing the outbound HTTP `GET /response?session=<16hex>` to a
+/// phone's ephemeral LAN pairing server (PC -> Phone, so zero PC firewall rules are needed),
+/// entirely off the UI thread.
+/// The UI polls [`PhoneFetchJob::try_take`] each frame; dropping the job cancels it without
+/// blocking (the worker observes the stop flag within one [`IO_SLICE`]).
+pub struct PhoneFetchJob {
+    pub ptr: LanHandoffPointer,
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<String, String>>,
 }
 
-fn fetch_response_from_addr(addr: SocketAddr, session_id: &[u8; 8]) -> Result<String, String> {
+impl PhoneFetchJob {
+    pub fn spawn(
+        ptr: LanHandoffPointer,
+        repaint_ctx: Option<eframe::egui::Context>,
+    ) -> Result<Self, String> {
+        if !is_rfc1918_ipv4(ptr.ip) || ptr.port < 1024 {
+            return Err("Refusing to connect to non-private-LAN phone address".into());
+        }
+        let addr = SocketAddr::from((ptr.ip, ptr.port));
+        Self::spawn_addr(ptr, addr, repaint_ctx)
+    }
+
+    fn spawn_addr(
+        ptr: LanHandoffPointer,
+        addr: SocketAddr,
+        repaint_ctx: Option<eframe::egui::Context>,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let stop_bg = Arc::clone(&stop);
+        let session_id = ptr.session_id;
+        thread::Builder::new()
+            .name("scruple-lan-phone-fetch".into())
+            .spawn(move || {
+                let res = fetch_response_from_addr(addr, &session_id, Some(&stop_bg));
+                if !stop_bg.load(Ordering::Relaxed) {
+                    let _ = tx.send(res);
+                    if let Some(ctx) = &repaint_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn phone fetch thread: {e}"))?;
+        Ok(Self { ptr, stop, rx })
+    }
+
+    /// Non-blocking poll: `None` while still in flight, `Some(result)` once finished.
+    pub fn try_take(&self) -> Option<Result<String, String>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Phone Wi-Fi fetch worker stopped unexpectedly".into()))
+            }
+        }
+    }
+}
+
+impl Drop for PhoneFetchJob {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn fetch_response_from_addr(
+    addr: SocketAddr,
+    session_id: &[u8; 8],
+    stop: Option<&AtomicBool>,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|e| {
         format!("Could not reach phone at {addr} over Wi-Fi ({e}). Ensure both devices are on the same Wi-Fi network.")
     })?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let deadline = Instant::now() + IO_TIMEOUT;
 
     let sess_hex = hex::encode(session_id);
     let req = format!(
         "GET /response?session={sess_hex} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     );
-    stream
-        .write_all(req.as_bytes())
+    write_all_with_deadline(&mut stream, req.as_bytes(), deadline, stop)
         .map_err(|e| format!("Failed sending request to phone: {e}"))?;
-    let _ = stream.flush();
 
-    let (status, body) = read_http_response(&mut stream, MAX_BODY_BYTES)?;
+    let (status, body) = read_http_response(&mut stream, MAX_BODY_BYTES, deadline, stop)?;
     if status != 200 {
         let preview = body.trim();
         return Err(if preview.is_empty() {
@@ -620,8 +841,7 @@ fn push_final_vault_to_addr(
     }
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
         .map_err(|e| format!("Could not reach phone at {addr} ({e})"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let deadline = Instant::now() + IO_TIMEOUT;
 
     let sess_hex = hex::encode(session_id);
     let mut payload = Vec::with_capacity(256 + trimmed.len());
@@ -633,12 +853,10 @@ fn push_final_vault_to_addr(
         .as_bytes(),
     );
     payload.extend_from_slice(trimmed.as_bytes());
-    stream
-        .write_all(&payload)
+    write_all_with_deadline(&mut stream, &payload, deadline, None)
         .map_err(|e| format!("Failed sending Final Vault to phone: {e}"))?;
-    let _ = stream.flush();
 
-    let (status, body) = read_http_response(&mut stream, 4096)?;
+    let (status, body) = read_http_response(&mut stream, 4096, deadline, None)?;
     if status != 200 {
         return Err(format!(
             "Phone rejected Final Vault push (HTTP {status}): {}",
@@ -648,19 +866,30 @@ fn push_final_vault_to_addr(
     Ok(())
 }
 
-fn read_http_response(stream: &mut TcpStream, max_body: usize) -> Result<(u16, String), String> {
+/// Read a phone's HTTP response, strictly bounded by the overall `deadline` (checked every
+/// [`IO_SLICE`]) and `stop`, so a trickling peer cannot hold the worker indefinitely.
+fn read_http_response(
+    stream: &mut TcpStream,
+    max_body: usize,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(u16, String), String> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     let header_end = loop {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| format!("Failed reading phone response: {e}"))?;
-        if n == 0 {
-            return Err("Phone closed connection before HTTP headers completed".into());
-        }
+        let n = match read_with_deadline(stream, &mut tmp, deadline, stop) {
+            SliceRead::Data(n) => n,
+            SliceRead::Eof => {
+                return Err("Phone closed connection before HTTP headers completed".into());
+            }
+            SliceRead::TimedOut => return Err("Timed out waiting for phone response".into()),
+            SliceRead::Cancelled => return Err("Phone request cancelled".into()),
+            SliceRead::Failed(e) => return Err(format!("Failed reading phone response: {e}")),
+        };
+        let scan_from = raw.len().saturating_sub(3);
         raw.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
         }
         if raw.len() > MAX_HEADER_BYTES {
             return Err("Phone HTTP response headers exceeded limit".into());
@@ -695,6 +924,9 @@ fn read_http_response(stream: &mut TcpStream, max_body: usize) -> Result<(u16, S
     }
 
     let mut body = raw[header_end..].to_vec();
+    if body.len() > max_body && content_length.is_none() {
+        return Err(format!("Phone response body exceeded max {max_body} bytes"));
+    }
     loop {
         if let Some(cl) = content_length {
             if body.len() >= cl {
@@ -702,24 +934,19 @@ fn read_http_response(stream: &mut TcpStream, max_body: usize) -> Result<(u16, S
                 break;
             }
         }
-        match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => {
+        match read_with_deadline(stream, &mut tmp, deadline, stop) {
+            SliceRead::Eof => break,
+            SliceRead::Data(n) => {
                 if body.len() + n > max_body {
                     return Err(format!("Phone response body exceeded max {max_body} bytes"));
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if content_length.is_none() && !body.is_empty() {
-                    break;
-                }
-                return Err(format!("Timed out reading phone response body: {e}"));
+            SliceRead::TimedOut => {
+                return Err("Timed out reading phone response body".into());
             }
-            Err(e) => return Err(format!("Error reading phone response body: {e}")),
+            SliceRead::Cancelled => return Err("Phone request cancelled".into()),
+            SliceRead::Failed(e) => return Err(format!("Error reading phone response body: {e}")),
         }
     }
     let body_str = String::from_utf8(body)
@@ -889,10 +1116,201 @@ mod tests {
             }
         });
 
-        let got = fetch_response_from_addr(addr, &session_id).expect("fetch response");
+        let got = fetch_response_from_addr(addr, &session_id, None).expect("fetch response");
         assert_eq!(got, fake_resp);
         push_final_vault_to_addr(addr, &session_id, fake_final).expect("push final vault");
         srv.join().unwrap();
         assert_eq!(received_vault.lock().unwrap().as_deref(), Some(fake_final));
+    }
+
+    fn handoff_ptr(addr: SocketAddr, session_id: [u8; 8]) -> LanHandoffPointer {
+        let SocketAddr::V4(v4) = addr else {
+            panic!("expected IPv4 test address");
+        };
+        LanHandoffPointer {
+            ip: *v4.ip(),
+            port: v4.port(),
+            session_id,
+        }
+    }
+
+    #[test]
+    fn sec25_slow_drip_request_aborts_at_io_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_c = Arc::clone(&done);
+        // Client drips one header byte every 50 ms and never finishes the request.
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for b in b"POST /pair HTTP/1.1\r\nX-Slow: ".iter().cycle() {
+                if done_c.load(Ordering::Relaxed) || s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
+        let timeout = Duration::from_millis(600);
+        let started = Instant::now();
+        let res = handle_pair_connection_with_timeout(
+            stream,
+            Network::Mainnet,
+            &[0u8; 8],
+            &[0u8; PK_LEN],
+            &HashSet::new(),
+            &stop,
+            timeout,
+        );
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        let _ = client.join();
+        let err = res.unwrap_err();
+        assert!(err.contains("timed out"), "err={err}");
+        assert!(elapsed >= timeout, "aborted early: {elapsed:?}");
+        assert!(
+            elapsed < timeout + IO_SLICE + Duration::from_millis(150),
+            "deadline overshoot: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sec25_stop_flag_aborts_idle_connection_within_one_slice() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle_client = TcpStream::connect(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            stop_c.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let res = handle_pair_connection_with_timeout(
+            stream,
+            Network::Mainnet,
+            &[0u8; 8],
+            &[0u8; PK_LEN],
+            &HashSet::new(),
+            &stop,
+            IO_TIMEOUT,
+        );
+        setter.join().unwrap();
+        assert!(res.unwrap_err().contains("cancelled"));
+        assert!(
+            started.elapsed() < Duration::from_millis(100) + IO_SLICE + Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn sec25_server_drop_returns_promptly_with_stalled_client() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x33u8; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = LanPairingServer::spawn_with_listener(
+            listener,
+            format!("http://192.168.1.50:{port}/pair"),
+            Network::Mainnet,
+            [7u8; 8],
+            pc_pk,
+            vec![pc_pk],
+            None,
+        )
+        .unwrap();
+        // Stalled client: sends a partial request and then goes silent, pinning the handler.
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stalled.write_all(b"POST /pair HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(150));
+
+        let started = Instant::now();
+        drop(server);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(500),
+            "drop blocked for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sec25_client_read_aborts_trickling_phone_at_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_c = Arc::clone(&done);
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nx");
+            while !done_c.load(Ordering::Relaxed) {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(600);
+        let res = read_http_response(&mut stream, MAX_BODY_BYTES, deadline, None);
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        assert!(res.unwrap_err().contains("Timed out"));
+        assert!(
+            elapsed < Duration::from_millis(600) + IO_SLICE + Duration::from_millis(150),
+            "trickle exceeded deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sec25_phone_fetch_job_runs_off_thread_and_drop_never_blocks() {
+        let session_id = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let fake_resp = "xslms1:r:BACKGROUNDFETCHTESTPAYLOAD";
+
+        // 1. Successful background fetch.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            write_http_response(s, 200, "OK", fake_resp).unwrap();
+        });
+        let job =
+            PhoneFetchJob::spawn_addr(handoff_ptr(addr, session_id), addr, None).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let res = loop {
+            if let Some(r) = job.try_take() {
+                break r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background fetch never completed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(res.unwrap(), fake_resp);
+        srv.join().unwrap();
+
+        // 2. Phone accepts but never answers: spawning and dropping must not block.
+        let silent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let started = Instant::now();
+        let job =
+            PhoneFetchJob::spawn_addr(handoff_ptr(silent_addr, session_id), silent_addr, None)
+                .expect("spawn");
+        assert!(job.try_take().is_none());
+        drop(job);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(silent);
+
+        // 3. Non-private-LAN targets are refused up front.
+        let public = LanHandoffPointer {
+            ip: Ipv4Addr::new(8, 8, 8, 8),
+            port: 18334,
+            session_id,
+        };
+        assert!(PhoneFetchJob::spawn(public, None).is_err());
     }
 }

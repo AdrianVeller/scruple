@@ -33,12 +33,32 @@ pub struct SavedPoolEntry {
     pub custom_address: String,
 }
 
+/// Load saved pools from `pools.json`, dropping any entry whose URL fails
+/// [`validate_pool_url`] (e.g. hand-edited `http://` or malformed URLs), so every
+/// loaded entry is a normalized `ws://`/`wss://` URL that the plaintext-warning and
+/// miner paths agree on.
 pub fn load_saved_pools(data_dir: &Path) -> Vec<SavedPoolEntry> {
     let path = data_dir.join(POOLS_FILENAME);
-    match fs::read_to_string(&path) {
+    let parsed = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<Vec<SavedPoolEntry>>(&raw).unwrap_or_default(),
         Err(_) => Vec::new(),
-    }
+    };
+    parsed
+        .into_iter()
+        .filter_map(|mut entry| match validate_pool_url(&entry.url) {
+            Ok(normalized) => {
+                entry.url = normalized;
+                Some(entry)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[gui] ignoring saved pool with invalid URL: {}",
+                    scruple::pool::sanitize_pool_display_str(&e, 160)
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 pub fn save_pools_atomic(data_dir: &Path, pools: &[SavedPoolEntry]) -> Result<(), String> {
@@ -193,9 +213,13 @@ pub fn spawn_continuous_miner(
     miner_ctrl: Arc<MinerControl>,
     wallet_dirty: Arc<AtomicBool>,
     mut known_used: HashSet<Hash32>,
-    threads: usize,
-    full_mem: bool,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     let mode = if full_mem {
         RandomXMode::FullMemory
     } else {
@@ -222,6 +246,7 @@ pub fn spawn_continuous_miner(
         wallet_dirty.store(true, Ordering::Release);
 
         let mut rx_miner = RandomXMiner::new(mode);
+        rx_miner.set_idle_gate(idle.map(scruple::idle::IdleGate::start));
         let hash_counter = Arc::new(AtomicU64::new(0));
 
         // Background hashrate sampler (updates every second while mining).
@@ -377,9 +402,13 @@ pub fn spawn_single_block_miner(
     miner_ctrl: Arc<MinerControl>,
     wallet_dirty: Arc<AtomicBool>,
     mut known_used: HashSet<Hash32>,
-    threads: usize,
-    full_mem: bool,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     thread::spawn(move || {
         // Hold macOS App Nap & idle-system-sleep inhibition for the entire
         // lifetime of the single-block mine.
@@ -404,6 +433,7 @@ pub fn spawn_single_block_miner(
             RandomXMode::Light
         };
         let mut rx = RandomXMiner::new(mode);
+        rx.set_idle_gate(idle.map(scruple::idle::IdleGate::start));
         let counter = Arc::new(AtomicU64::new(0));
 
         while !miner_ctrl.single_cancel.load(Ordering::Relaxed) {
@@ -512,6 +542,13 @@ pub fn spawn_single_block_miner(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MinerSettings {
+    pub threads: usize,
+    pub full_mem: bool,
+    pub idle: Option<scruple::idle::IdleConfig>,
+}
+
 /// Spawn a pooled RandomX miner worker connected to an external `scruple-pool-v1` server (`ws://` / `wss://`).
 pub fn spawn_gui_pool_miner(
     pool_url: String,
@@ -519,9 +556,13 @@ pub fn spawn_gui_pool_miner(
     worker_name: String,
     network: Network,
     miner_ctrl: Arc<MinerControl>,
-    threads: usize,
-    full_mem: bool,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
     miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
     miner_ctrl.pool_active.store(true, Ordering::SeqCst);
@@ -592,7 +633,8 @@ pub fn spawn_gui_pool_miner(
         });
 
         let cfg = PoolMineConfig::new(pool_url, reward_address, worker_name, threads, full_mem)
-            .with_network(network);
+            .with_network(network)
+            .with_idle(idle);
         if let Err(e) = run_pool_miner_with_telemetry(&cfg, Arc::clone(&stop), Arc::clone(&tel)) {
             miner_ctrl.push_event(true, format!("Pool miner error: {e}"));
         }
@@ -683,8 +725,11 @@ mod tests {
                 Arc::clone(&miner_ctrl),
                 Arc::clone(&wallet_dirty),
                 empty_used.clone(),
-                1,
-                false,
+                MinerSettings {
+                    threads: 1,
+                    full_mem: false,
+                    idle: None,
+                },
             );
             h.join().unwrap();
             assert!(
@@ -725,8 +770,11 @@ mod tests {
             Arc::clone(&miner_ctrl),
             Arc::clone(&wallet_dirty),
             empty_used.clone(),
-            1,
-            false,
+            MinerSettings {
+                threads: 1,
+                full_mem: false,
+                idle: None,
+            },
         );
         cancelled.join().unwrap();
         assert!(miner_ctrl.active_payout().is_none());
@@ -771,6 +819,37 @@ mod tests {
         }];
         save_pools_atomic(&dir, &entries).unwrap();
         assert_eq!(load_saved_pools(&dir), entries);
+
+        // SEC-24: hand-edited / legacy entries with http:// or malformed URLs are dropped,
+        // and surviving URLs are normalized.
+        let mixed = vec![
+            SavedPoolEntry {
+                name: "Plain HTTP".into(),
+                url: "http://pool.example.com/ws".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+            SavedPoolEntry {
+                name: "Garbage".into(),
+                url: "wss://bad host/ws".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+            SavedPoolEntry {
+                name: "Padded".into(),
+                url: "  ws://pool.example.com:8334/ws  ".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+        ];
+        save_pools_atomic(&dir, &mixed).unwrap();
+        let loaded = load_saved_pools(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Padded");
+        assert_eq!(loaded[0].url, "ws://pool.example.com:8334/ws");
+        assert!(scruple::pool::is_unencrypted_remote_pool_url(
+            &loaded[0].url
+        ));
         let _ = fs::remove_dir_all(&dir);
 
         // Regression test: an invalid reward address causes run_pool_miner_with_telemetry to
@@ -784,8 +863,11 @@ mod tests {
             "rig".into(),
             Network::Mainnet,
             Arc::clone(&ctrl),
-            1,
-            false,
+            MinerSettings {
+                threads: 1,
+                full_mem: false,
+                idle: None,
+            },
         );
         h.join().unwrap();
         assert!(!ctrl.running.load(Ordering::SeqCst));

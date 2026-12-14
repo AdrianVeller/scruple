@@ -373,15 +373,33 @@ fn btc_p2p_handshake_edge_cases_duplicate_hello_bad_hello_and_mid_session_bad_ma
         let gen = ctx.chain.lock().unwrap().tip_hash();
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
-        let mut s = connect_and_handshake(addr, magic, 5, gen, "127.0.0.1:28901");
+        // Start a real listening peer so feeler verification promotes `peer_listen_str`!
+        let peer_listener = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let peer_listen_addr = start_p2p_with_addr(Arc::clone(&peer_listener)).unwrap();
+        let peer_listen_str = peer_listen_addr.to_string();
+
+        let mut s = connect_and_handshake(addr, magic, 5, gen, &peer_listen_str);
         let _ = ping_fence(&mut s, magic, 1);
 
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                ctx.peer_infos()
+                    .first()
+                    .and_then(|p| p.advertised_addr.as_deref())
+                    == Some(peer_listen_str.as_str())
+            }),
+            "feeler probe should verify reachable loopback peer listen addr"
+        );
         let infos1 = ctx.peer_infos();
         assert_eq!(infos1.len(), 1);
         assert_eq!(infos1[0].best_height, 5);
         assert_eq!(
             infos1[0].advertised_addr.as_deref(),
-            Some("127.0.0.1:28901")
+            Some(peer_listen_str.as_str())
         );
 
         // Send a second HELLO claiming height 999 and a different address.
@@ -401,7 +419,7 @@ fn btc_p2p_handshake_edge_cases_duplicate_hello_bad_hello_and_mid_session_bad_ma
         );
         assert_eq!(
             infos2[0].advertised_addr.as_deref(),
-            Some("127.0.0.1:28901"),
+            Some(peer_listen_str.as_str()),
             "duplicate HELLO must not overwrite advertised_addr"
         );
         assert_eq!(ctx.misbehavior_score(lo), 0);
@@ -410,6 +428,7 @@ fn btc_p2p_handshake_edge_cases_duplicate_hello_bad_hello_and_mid_session_bad_ma
         s.write_all(b"XXXX\x08\x08\x00\x00\x0012345678").unwrap();
         s.flush().unwrap();
         assert!(wait_until(Duration::from_secs(3), || ctx.is_banned(lo)));
+        peer_listener.shutdown();
         ctx.shutdown();
     }
 
@@ -827,17 +846,18 @@ fn btc_p2p_get_peers_get_headers_rate_limits_and_per_session_gossip_cap() {
     let mut s = connect_and_handshake(addr, magic, 0, gen, "");
 
     // 1. Per-session MSG_PEERS gossip cap (MAX_PEERS_RECV_PER_SESSION = 128):
-    //    Send 3 batches of 64 unique valid public peers (192 total) on one session.
+    //    Send 3 batches of 64 unique valid public peers (192 total) across distinct `/16`
+    //    subnets (staying within SEC-20's per-`/16` bucket cap) on one session.
     for batch in 0..3u8 {
         let peers: Vec<String> = (0..MAX_PEERS_PER_MSG)
-            .map(|i| format!("198.51.{}.{}:28333", batch + 1, i + 1))
+            .map(|i| format!("198.{}.{}.1:28333", 50 + i, batch + 1))
             .collect();
         write_frame_with_magic(&mut s, magic, MSG_PEERS, &encode_peers(&peers)).unwrap();
     }
     let _ = ping_fence(&mut s, magic, 601);
 
     let known = ctx.peer_list();
-    let learned_from_gossip = known.iter().filter(|a| a.starts_with("198.51.")).count();
+    let learned_from_gossip = known.iter().filter(|a| a.starts_with("198.")).count();
     assert_eq!(
         learned_from_gossip,
         MAX_PEERS_PER_MSG * 2,

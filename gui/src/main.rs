@@ -56,7 +56,7 @@ use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 use byoe::ByoeWizardState;
 use miner::{
     load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
-    spawn_single_block_miner, MinerControl, SavedPoolEntry,
+    spawn_single_block_miner, MinerControl, MinerSettings, SavedPoolEntry,
 };
 use multisig::MultisigState;
 use pool_view::PoolSubTab;
@@ -363,6 +363,8 @@ pub(crate) enum Dialog {
         passphrase: String,
         confirm: String,
         byoe: ByoeWizardState,
+        /// SEC-11: explicit acknowledgment that a blank passphrase stores keys unencrypted.
+        ack_unencrypted: bool,
         error: Option<String>,
     },
     Backup {
@@ -388,6 +390,8 @@ pub(crate) enum Dialog {
         mnemonic: String,
         passphrase: String,
         confirm: String,
+        /// SEC-11: explicit acknowledgment that a blank passphrase stores keys unencrypted.
+        ack_unencrypted: bool,
         error: Option<String>,
     },
     Unlock {
@@ -528,6 +532,8 @@ pub(crate) struct ScrupleApp {
     pub(crate) max_threads: usize,
     pub(crate) miner_threads: usize,
     pub(crate) miner_full_mem: bool,
+    pub(crate) miner_idle_only: bool,
+    pub(crate) miner_idle_max_load: u8,
     pub(crate) miner_pool_mode: bool,
     pub(crate) saved_pools: Vec<SavedPoolEntry>,
     pub(crate) selected_pool_idx: usize,
@@ -660,6 +666,8 @@ impl ScrupleApp {
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
+            miner_idle_only: false,
+            miner_idle_max_load: scruple::idle::DEFAULT_IDLE_MAX_LOAD_PERCENT,
             miner_pool_mode: !saved_pools.is_empty(),
             saved_pools,
             selected_pool_idx: 0,
@@ -899,6 +907,7 @@ impl ScrupleApp {
             passphrase: String::new(),
             confirm: String::new(),
             byoe: ByoeWizardState::default(),
+            ack_unencrypted: false,
             error: None,
         });
     }
@@ -914,6 +923,7 @@ impl ScrupleApp {
             mnemonic: String::new(),
             passphrase: String::new(),
             confirm: String::new(),
+            ack_unencrypted: false,
             error: None,
         });
     }
@@ -921,6 +931,7 @@ impl ScrupleApp {
     fn maybe_reconcile_wallet(
         &mut self,
         snap_height: u64,
+        snap_header_height: u64,
         snap_wallet_path: &Option<PathBuf>,
         owned: &Option<(u64, HashSet<OutPoint>)>,
     ) {
@@ -938,13 +949,20 @@ impl ScrupleApp {
             if snap_wallet_path.as_ref() != Some(&aw.path) {
                 return;
             }
+            // SEC-14: never reconcile against a chain view that is still in IBD / empty or
+            // that has not yet reached the heights our pending spends refer to; otherwise
+            // pending spends would be wrongly treated as vanished and their locks dropped.
+            if !reconcile_allowed(snap_height, snap_header_height, &aw.wallet.pending_spent) {
+                return;
+            }
             if !aw.wallet.pending_spent.is_empty()
                 || aw.wallet.tx_history.iter().any(|e| !e.confirmed)
             {
                 let before_pending = aw.wallet.pending_spent.len();
                 let before_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
-                aw.wallet.reconcile_with_owned_outpoints(live_outpoints);
+                aw.wallet
+                    .reconcile_with_owned_outpoints_at_height(live_outpoints, Some(snap_height));
                 let after_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
                 if aw.wallet.pending_spent.len() != before_pending
@@ -1062,8 +1080,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         let mode_label = if full_mem {
@@ -1074,6 +1095,12 @@ impl ScrupleApp {
         self.set_ok(format!(
             "RandomX solo miner started ({threads} threads, {mode_label}; payout rotates per found block)."
         ));
+    }
+
+    pub(crate) fn idle_config(&self) -> Option<scruple::idle::IdleConfig> {
+        self.miner_idle_only.then(|| {
+            scruple::idle::IdleConfig::default().with_max_load(Some(self.miner_idle_max_load))
+        })
     }
 
     pub(crate) fn mine_single_block(&mut self, known_used: &HashSet<Hash32>) {
@@ -1101,8 +1128,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         self.set_ok(format!(
@@ -1309,8 +1339,11 @@ impl ScrupleApp {
             worker,
             self.network,
             Arc::clone(&self.miner),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
         self.sync_pool_visualizer_target();
         let mode_label = if full_mem {
@@ -1787,7 +1820,12 @@ impl eframe::App for ScrupleApp {
         }
 
         let snap = self.snapshot.lock().unwrap().clone();
-        self.maybe_reconcile_wallet(snap.height, &snap.wallet_path, &snap.owned_outpoints);
+        self.maybe_reconcile_wallet(
+            snap.height,
+            snap.header_height,
+            &snap.wallet_path,
+            &snap.owned_outpoints,
+        );
 
         self.render_frame_with_snapshot(ui, &snap);
     }
@@ -2222,6 +2260,20 @@ fn show_startup_error_window(message: &str) {
     );
 }
 
+/// SEC-14: whether the wallet may be reconciled against the current chain view.
+///
+/// Reconciliation is skipped while the node is in IBD (`height < header_height`), while the
+/// chain view is empty (`height == 0`), or while the tip is still below the highest
+/// `OutPoint::height` referenced by a pending spend — in each case the outpoint simply has
+/// not been seen yet, and treating it as "vanished" would wrongly drop spend locks.
+fn reconcile_allowed(height: u64, header_height: u64, pending_spent: &HashSet<OutPoint>) -> bool {
+    if height == 0 || height < header_height {
+        return false;
+    }
+    let max_pending = pending_spent.iter().map(|op| op.height).max().unwrap_or(0);
+    height >= max_pending
+}
+
 fn main() {
     if let Err(e) = run_gui() {
         eprintln!("error: {e}");
@@ -2245,6 +2297,29 @@ mod tests {
     use scruple::rpc::SpendableUtxo;
     use scruple::types::Output;
     use scruple::wallet::WalletFileLock;
+
+    #[test]
+    fn sec14_reconcile_gated_on_ibd_and_pending_spend_heights() {
+        let op = |height| OutPoint {
+            height,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let empty = HashSet::new();
+        // Empty chain view (height 0) never reconciles.
+        assert!(!reconcile_allowed(0, 0, &empty));
+        // Still in IBD (tip below best header) never reconciles.
+        assert!(!reconcile_allowed(10, 50, &empty));
+        // Synced with no pending spends: allowed.
+        assert!(reconcile_allowed(10, 10, &empty));
+
+        // Pending spend at height 50 while chain is only at 10: must preserve locks.
+        let pending: HashSet<OutPoint> = [op(5), op(50)].into_iter().collect();
+        assert!(!reconcile_allowed(10, 10, &pending));
+        assert!(!reconcile_allowed(49, 49, &pending));
+        assert!(reconcile_allowed(50, 50, &pending));
+        assert!(reconcile_allowed(60, 60, &pending));
+    }
 
     #[test]
     fn gui_parse_scruples_and_launch_guards() {

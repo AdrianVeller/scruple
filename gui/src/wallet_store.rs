@@ -312,10 +312,14 @@ pub fn rescan_wallet_local(
     let synced_height = chain.height();
     let header_height = chain.header_height();
     let summary = wallet
-        .rescan_with_seen_query(
+        .try_rescan_with_seen_query(
             gap_limit,
-            |hashes: &[Hash32]| Ok(chain.utxos_for_addresses(hashes)),
-            |hashes: &[Hash32]| Ok(chain.seen_addresses(hashes)),
+            |hashes: &[Hash32]| chain.try_utxos_for_addresses(hashes),
+            |hashes: &[Hash32]| {
+                chain
+                    .try_seen_addresses(hashes)
+                    .map(|v| v.into_iter().collect())
+            },
         )
         .map_err(|e| e.to_string())?;
     Ok(LocalRescanOutcome {

@@ -161,6 +161,9 @@ pub struct ActiveChainUpdate {
     /// `--txindex` is active (removals are applied strictly before insertions so a tx moved by a
     /// reorg lands at its new location), or `None` when disabled (marks any prior txindex stale).
     pub txindex_update: Option<TxIndexUpdate>,
+    /// Side-branch block hashes newly body-validated during a reorg whose `HEADERS_TABLE` flags
+    /// must be atomically upgraded to `FLAG_HAS_BODY | FLAG_BODY_VALIDATED`.
+    pub validated_side_hashes: Vec<Hash32>,
 }
 
 /// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
@@ -181,6 +184,18 @@ pub struct ChainStore {
 }
 
 impl ChainStore {
+    /// Test-only helper to delete a block body from `BLOCKS_TABLE` (simulating DB corruption
+    /// while leaving headers/undo intact) for `SEC-16` / `SEC-29` fail-closed tests.
+    #[cfg(test)]
+    pub(crate) fn test_delete_block_body(&self, hash: &Hash32) {
+        let w = self.db.begin_write().unwrap();
+        {
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+            blk_tbl.remove(hash).unwrap();
+        }
+        w.commit().unwrap();
+    }
+
     /// Open or create a persistent `redb` database file on disk.
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
         let db = Database::create(path)?;
@@ -311,7 +326,32 @@ impl ChainStore {
             let mut active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
             let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
             let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let utxo_tbl = w.open_table(UTXOS_TABLE)?;
+            let addr_tbl = w.open_table(ADDR_UTXOS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            let tx_tbl = w.open_table(TX_INDEX_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+
+            // Fail closed on partial/logical DB corruption: if `META_GENESIS_HASH` is absent,
+            // every table must be empty before seeding a fresh genesis database.
+            if !meta_tbl.is_empty()?
+                || !hdr_tbl.is_empty()?
+                || !active_tbl.is_empty()?
+                || !best_hdr_tbl.is_empty()?
+                || !blk_tbl.is_empty()?
+                || !utxo_tbl.is_empty()?
+                || !addr_tbl.is_empty()?
+                || !undo_tbl.is_empty()?
+                || !tx_tbl.is_empty()?
+                || !invalid_tbl.is_empty()?
+                || !seen_tbl.is_empty()?
+            {
+                return Err(StorageError::Corrupt(
+                    "missing genesis_hash metadata in non-empty database".into(),
+                ));
+            }
+            drop((utxo_tbl, addr_tbl, tx_tbl, invalid_tbl, seen_tbl));
 
             hdr_tbl.insert(&expected_hash, encoded_entry.as_slice())?;
             active_tbl.insert(0u64, &expected_hash)?;
@@ -371,6 +411,40 @@ impl ChainStore {
         }
     }
 
+    /// Direct raw-bytes lookup in `BLOCKS_TABLE` without decoding/re-encoding `Block`.
+    pub fn get_block_raw(&self, hash: &Hash32) -> Result<Option<Vec<u8>>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.get(hash)?.map(|guard| guard.value().to_vec()))
+    }
+
+    /// Direct raw-bytes lookup in `BLOCKS_TABLE` that checks the stored byte length BEFORE
+    /// copying into a `Vec<u8>`. Returns `Ok(None)` if absent, `Ok(Some(Ok(bytes)))` if the
+    /// block fits within `max_bytes`, or `Ok(Some(Err(actual_len)))` if it exceeds `max_bytes`.
+    pub fn get_block_raw_within(
+        &self,
+        hash: &Hash32,
+        max_bytes: usize,
+    ) -> Result<Option<Result<Vec<u8>, usize>>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.get(hash)?.map(|guard| {
+            let slice = guard.value();
+            if slice.len() > max_bytes {
+                Err(slice.len())
+            } else {
+                Ok(slice.to_vec())
+            }
+        }))
+    }
+
+    /// Number of block bodies currently persisted in `BLOCKS_TABLE`.
+    pub fn stored_block_count(&self) -> Result<usize, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.len()? as usize)
+    }
+
     pub fn get_active_hash_at(&self, height: u64) -> Result<Option<Hash32>, StorageError> {
         let r = self.db.begin_read()?;
         let tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
@@ -410,11 +484,27 @@ impl ChainStore {
         let resulting_best: StoredHeaderEntry;
         {
             let mut meta_tbl = w.open_table(META_TABLE)?;
-            let hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
             let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
             let mut invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
 
             invalid_tbl.insert(hash, 1u8)?;
+            // Evict any staged or persisted body/undo for the newly invalidated block.
+            blk_tbl.remove(hash)?;
+            undo_tbl.remove(hash)?;
+            let cleared_hdr = hdr_tbl
+                .get(hash)?
+                .map(|g| {
+                    let mut e = decode_header_entry(*hash, g.value())?;
+                    e.flags &= !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED);
+                    Ok::<_, StorageError>(encode_header_entry(&e))
+                })
+                .transpose()?;
+            if let Some(bytes) = cleared_hdr {
+                hdr_tbl.insert(hash, bytes.as_slice())?;
+            }
             let meta = read_meta_from_table(&meta_tbl)?;
 
             let mut best_affected = meta.best_header_hash == *hash;
@@ -647,17 +737,22 @@ impl ChainStore {
                 }
             }
 
-            // Scan all available active blocks (skipping unspendable height-0 genesis burn).
+            // Scan all unpruned active blocks (skipping unspendable height-0 genesis burn).
+            // Fail closed with `StorageError::Corrupt` if any unpruned active height or block
+            // body is missing rather than silently skipping it and marking the tip synced.
             let start_h = meta.pruned_below_height.max(1);
             if meta.tip_height >= start_h {
                 for h in start_h..=meta.tip_height {
-                    let Some(hash_guard) = active_tbl.get(h)? else {
-                        continue;
-                    };
-                    let hash = *hash_guard.value();
-                    let Some(raw) = blk_tbl.get(&hash)? else {
-                        continue;
-                    };
+                    let hash = active_tbl.get(h)?.map(|g| *g.value()).ok_or_else(|| {
+                        StorageError::Corrupt(format!(
+                            "missing active hash at height {h} while syncing seen_addrs"
+                        ))
+                    })?;
+                    let raw = blk_tbl.get(&hash)?.ok_or_else(|| {
+                        StorageError::Corrupt(format!(
+                            "missing unpruned active block body at height {h} while syncing seen_addrs"
+                        ))
+                    })?;
                     let block = Block::from_bytes(raw.value()).map_err(|e| {
                         StorageError::Corrupt(format!("block decode at height {h}: {e}"))
                     })?;
@@ -896,6 +991,7 @@ impl ChainStore {
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
             let mut tx_tbl = w.open_table(TX_INDEX_TABLE)?;
             let mut seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
 
             hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
             blk_tbl.insert(&commit.hash, commit.raw_block)?;
@@ -921,6 +1017,20 @@ impl ChainStore {
             };
 
             if let Some(active) = commit.active_update {
+                for shash in &active.validated_side_hashes {
+                    let updated_bytes = hdr_tbl
+                        .get(shash)?
+                        .map(|g| {
+                            let mut e = decode_header_entry(*shash, g.value())?;
+                            e.flags =
+                                (e.flags & !FLAG_BODY_PRUNED) | FLAG_HAS_BODY | FLAG_BODY_VALIDATED;
+                            Ok::<_, StorageError>(encode_header_entry(&e))
+                        })
+                        .transpose()?;
+                    if let Some(bytes) = updated_bytes {
+                        hdr_tbl.insert(shash, bytes.as_slice())?;
+                    }
+                }
                 for (h, hash) in active.active_height_updates {
                     active_tbl.insert(h, &hash)?;
                 }
@@ -1018,6 +1128,15 @@ impl ChainStore {
                                 META_PRUNED_BELOW_HEIGHT,
                                 current_pruned_below.to_le_bytes().as_slice(),
                             )?;
+                            let _ = gc_stale_side_branches_in_tx(
+                                &mut hdr_tbl,
+                                &active_tbl,
+                                &best_hdr_tbl,
+                                &invalid_tbl,
+                                &mut blk_tbl,
+                                &mut undo_tbl,
+                                current_pruned_below,
+                            )?;
                         }
                     }
                 }
@@ -1029,7 +1148,8 @@ impl ChainStore {
         Ok(resulting_pruned_below)
     }
 
-    /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`.
+    /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`,
+    /// including garbage-collecting stale non-active side-branch entries in `BLOCKS_TABLE`.
     pub fn prune_to_keep(&self, keep: u64) -> Result<u64, StorageError> {
         let keep = keep.max(1);
         let w = self.db.begin_write()?;
@@ -1038,6 +1158,8 @@ impl ChainStore {
             let mut meta_tbl = w.open_table(META_TABLE)?;
             let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
             let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
             let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
 
@@ -1084,10 +1206,109 @@ impl ChainStore {
             } else {
                 new_pruned_below = current_pruned_below;
             }
+            if new_pruned_below > 0 {
+                let _ = gc_stale_side_branches_in_tx(
+                    &mut hdr_tbl,
+                    &active_tbl,
+                    &best_hdr_tbl,
+                    &invalid_tbl,
+                    &mut blk_tbl,
+                    &mut undo_tbl,
+                    new_pruned_below,
+                )?;
+            }
         }
         w.commit()?;
         Ok(new_pruned_below)
     }
+
+    /// Garbage-collect stale non-active side-branch entries in `BLOCKS_TABLE` whose height is
+    /// strictly below `below_height` (or which are permanently invalidated), preserving genesis,
+    /// active-chain blocks, and any in-progress best-header chain bodies.
+    pub fn gc_stale_side_branches(&self, below_height: u64) -> Result<usize, StorageError> {
+        let w = self.db.begin_write()?;
+        let removed;
+        {
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            removed = gc_stale_side_branches_in_tx(
+                &mut hdr_tbl,
+                &active_tbl,
+                &best_hdr_tbl,
+                &invalid_tbl,
+                &mut blk_tbl,
+                &mut undo_tbl,
+                below_height,
+            )?;
+        }
+        w.commit()?;
+        Ok(removed)
+    }
+}
+
+fn gc_stale_side_branches_in_tx(
+    hdr_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    active_tbl: &impl ReadableTable<u64, &'static [u8; 32]>,
+    best_hdr_tbl: &impl ReadableTable<u64, &'static [u8; 32]>,
+    invalid_tbl: &impl ReadableTable<&'static [u8; 32], u8>,
+    blk_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    undo_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    below_height: u64,
+) -> Result<usize, StorageError> {
+    let mut to_gc: Vec<(Hash32, Option<StoredHeaderEntry>)> = Vec::new();
+    for item in blk_tbl.iter()? {
+        let (k, _) = item?;
+        let hash = *k.value();
+        let entry_opt = hdr_tbl
+            .get(&hash)?
+            .map(|g| decode_header_entry(hash, g.value()))
+            .transpose()?;
+        match entry_opt {
+            None => {
+                // Orphaned block body with no header metadata.
+                to_gc.push((hash, None));
+            }
+            Some(entry) => {
+                if entry.height == 0 {
+                    continue;
+                }
+                let on_active = active_tbl
+                    .get(entry.height)?
+                    .map(|g| *g.value() == hash)
+                    .unwrap_or(false);
+                if on_active {
+                    continue;
+                }
+                let on_best_header = best_hdr_tbl
+                    .get(entry.height)?
+                    .map(|g| *g.value() == hash)
+                    .unwrap_or(false);
+                if on_best_header {
+                    continue;
+                }
+                let is_invalid = invalid_tbl.get(&hash)?.is_some();
+                if is_invalid || entry.height < below_height {
+                    to_gc.push((hash, Some(entry)));
+                }
+            }
+        }
+    }
+
+    let removed = to_gc.len();
+    for (hash, entry_opt) in to_gc {
+        blk_tbl.remove(&hash)?;
+        undo_tbl.remove(&hash)?;
+        if let Some(mut entry) = entry_opt {
+            entry.flags = (entry.flags & !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED)) | FLAG_BODY_PRUNED;
+            let encoded = encode_header_entry(&entry);
+            hdr_tbl.insert(&hash, encoded.as_slice())?;
+        }
+    }
+    Ok(removed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1657,7 @@ mod tests {
                     utxos_removed: vec![],
                     utxos_added: vec![(op, utxo)],
                     txindex_update: None,
+                    validated_side_hashes: vec![],
                 }),
                 prune_keep_blocks: None,
             })
@@ -1639,5 +1861,124 @@ mod tests {
         assert_eq!(meta.best_header_height, 2);
         assert_eq!(store.get_best_header_hash_at(2).unwrap(), Some(ea2.hash));
         assert_eq!(store.get_best_header_hash_at(3).unwrap(), None);
+    }
+
+    #[test]
+    fn sec16_ensure_seen_addrs_synced_errors_corrupt_on_missing_unpruned_block_body() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        let addr1 = [0xA1; 32];
+        let cb1 = crate::types::Transaction::new_coinbase(1, addr1, 100_000_000);
+        let mut hdr1 = genesis.header.clone();
+        hdr1.prev_hash = genesis.header.block_hash();
+        hdr1.merkle_root = Block::compute_merkle_root(std::slice::from_ref(&cb1));
+        hdr1.timestamp += 300;
+        let b1 = Block {
+            header: hdr1,
+            transactions: vec![cb1],
+        };
+        let h1 = b1.header.block_hash();
+        let raw1 = b1.to_bytes();
+        let entry1 = StoredHeaderEntry {
+            height: 1,
+            hash: h1,
+            cum_work: U256::from_u64(10),
+            header: b1.header.clone(),
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .commit_block(BlockCommit {
+                hash: h1,
+                entry: entry1,
+                raw_block: &raw1,
+                best_header_update: Some((0, vec![(1, h1)], h1, 1)),
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 0,
+                    new_tip_hash: h1,
+                    new_tip_height: 1,
+                    active_height_updates: vec![(1, h1)],
+                    undo_entries: vec![(h1, BlockUndo::default())],
+                    utxos_removed: vec![],
+                    utxos_added: vec![],
+                    txindex_update: None,
+                    validated_side_hashes: vec![],
+                }),
+                prune_keep_blocks: None,
+            })
+            .unwrap();
+
+        // Corrupt the unpruned DB: remove block 1 body AND clear META_SEEN_ADDRS_TIP_HASH so
+        // `ensure_seen_addrs_synced` must scan unpruned active height 1.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_SEEN_ADDRS_TIP_HASH).unwrap();
+                let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+                blk_tbl.remove(&h1).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let err = store
+            .ensure_seen_addrs_synced()
+            .expect_err("missing unpruned active block body must fail closed with Corrupt");
+        assert!(
+            matches!(err, StorageError::Corrupt(ref msg) if msg.contains("height 1")),
+            "expected StorageError::Corrupt mentioning height 1, got: {err:?}"
+        );
+
+        // Verify META_SEEN_ADDRS_TIP_HASH was NOT marked synced on failure.
+        let r = store.db.begin_read().unwrap();
+        let meta_tbl = r.open_table(META_TABLE).unwrap();
+        assert!(
+            meta_tbl.get(META_SEEN_ADDRS_TIP_HASH).unwrap().is_none(),
+            "failed seen_addrs sync must not mark tip synced"
+        );
+    }
+
+    #[test]
+    fn sec29_ensure_initialized_rejects_missing_genesis_meta_on_non_empty_db() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        // Case 1: Delete META_GENESIS_HASH while other META_TABLE + data tables remain populated.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_GENESIS_HASH).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let err = store
+            .ensure_initialized(&genesis)
+            .expect_err("missing META_GENESIS_HASH on non-empty DB must return Corrupt");
+        assert!(
+            matches!(err, StorageError::Corrupt(_)),
+            "expected StorageError::Corrupt, got: {err:?}"
+        );
+
+        // Case 2: Clear the ENTIRE META_TABLE while leaving HEADERS_TABLE/BLOCKS_TABLE non-empty.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let _ = w.delete_table(META_TABLE).unwrap();
+                let _ = w.open_table(META_TABLE).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let err2 = store
+            .ensure_initialized(&genesis)
+            .expect_err("empty META_TABLE with populated chain tables must return Corrupt");
+        assert!(
+            matches!(err2, StorageError::Corrupt(_)),
+            "expected StorageError::Corrupt, got: {err2:?}"
+        );
     }
 }

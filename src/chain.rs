@@ -60,6 +60,12 @@ const MAX_RBF_SUPERSEDED: usize = 8_192;
 /// isogeny rerouting) to O(1) verifications per mempool entry.
 const MAX_ALT_AUTH_RECHECKS_PER_TX: usize = 2;
 
+/// Maximum fork depth (in active blocks) for eagerly validating/persisting a non-winning
+/// competitive side branch (must also have >= 50% of active work since the fork point).
+/// Deeper or lower-work side branches are deferred to headers-first until their cumulative
+/// work actually exceeds `tip_entry.cum_work`.
+const MAX_SHALLOW_SIDE_BRANCH_DEPTH: u64 = 6;
+
 /// Storage and indexing configuration for opening a persistent `ChainState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainConfig {
@@ -121,6 +127,8 @@ pub enum ChainError {
     MempoolFull,
     #[error("cannot reorg to height {fork_height} below pruned height {pruned_below}")]
     PrunedReorg { fork_height: u64, pruned_below: u64 },
+    #[error("low-work side-branch block deferred (fork depth {fork_depth})")]
+    LowWorkSideBranch { fork_depth: u64 },
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("storage error: {0}")]
@@ -179,6 +187,8 @@ pub struct MempoolEntry {
     pub spent_utxos: Vec<Utxo>,
     /// Local admission timestamp used for bounded mempool TTL expiration.
     pub received_at: Instant,
+    /// Last timestamp this entry was selected for periodic P2P mempool rebroadcast (`None` if never).
+    pub last_rebroadcast_at: Option<Instant>,
     /// Distinct alternate `wtxid`s already verified valid for this `txid` (capped at
     /// `MAX_ALT_AUTH_RECHECKS_PER_TX` to prevent unpenalized non-SUF-CMA re-verification DoS).
     pub verified_alt_wtxids: Vec<Hash32>,
@@ -833,18 +843,12 @@ impl ChainState {
         self.clock_skew_warnings = self.clock_skew_warnings.saturating_add(1);
     }
 
-    /// Return the subset of `addrs` that have EVER appeared in a confirmed on-chain output
-    /// (spent or unspent), backed by the persistent `SEEN_ADDRS_TABLE` index.
-    /// Returns every address hash in `addrs` that has ever appeared in a confirmed output
-    /// (including spent outputs and outputs from pruned blocks) OR currently appears in an
-    /// unconfirmed mempool transaction output.
-    pub fn seen_addresses(&self, addrs: &[Hash32]) -> Vec<Hash32> {
-        let mut seen: HashSet<Hash32> = self
-            .store
-            .seen_addresses(addrs)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+    /// Fallible query returning every address hash in `addrs` that has ever appeared in a
+    /// confirmed output (including spent outputs and outputs from pruned blocks) OR currently
+    /// appears in an unconfirmed mempool transaction output.
+    /// Propagates underlying `StorageError`s instead of silently returning an empty set.
+    pub fn try_seen_addresses(&self, addrs: &[Hash32]) -> Result<Vec<Hash32>, StorageError> {
+        let mut seen: HashSet<Hash32> = self.store.seen_addresses(addrs)?.into_iter().collect();
         if !self.mempool.is_empty() && seen.len() < addrs.len() {
             let wanted: HashSet<Hash32> = addrs.iter().copied().collect();
             for entry in self.mempool.values() {
@@ -862,7 +866,16 @@ impl ChainState {
                 out.push(*a);
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// Return the subset of `addrs` that have EVER appeared in a confirmed on-chain output
+    /// (spent or unspent), backed by the persistent `SEEN_ADDRS_TABLE` index.
+    /// Returns every address hash in `addrs` that has ever appeared in a confirmed output
+    /// (including spent outputs and outputs from pruned blocks) OR currently appears in an
+    /// unconfirmed mempool transaction output.
+    pub fn seen_addresses(&self, addrs: &[Hash32]) -> Vec<Hash32> {
+        self.try_seen_addresses(addrs).unwrap_or_default()
     }
 
     /// Returns `true` iff the full block body is validated and currently stored (not pruned or header-only).
@@ -903,6 +916,58 @@ impl ChainState {
 
     pub fn get_block(&self, hash: &Hash32) -> Option<Block> {
         self.store.get_block(hash).ok().flatten()
+    }
+
+    /// Return the raw serialized bytes of a body-validated block directly from `BLOCKS_TABLE`
+    /// without decoding or re-encoding `Block` (used by P2P `MSG_GET_BLOCK`).
+    pub fn get_block_raw(&self, hash: &Hash32) -> Option<Vec<u8>> {
+        if !self.has_block(hash) {
+            return None;
+        }
+        self.store.get_block_raw(hash).ok().flatten()
+    }
+
+    /// Budget-checked raw lookup in `BLOCKS_TABLE` that avoids allocating/copying when the stored
+    /// block exceeds `max_bytes`. Returns `None` if absent/unvalidated, `Some(Ok(bytes))` if it
+    /// fits within `max_bytes`, or `Some(Err(actual_len))` if larger than `max_bytes`.
+    pub fn get_block_raw_within(
+        &self,
+        hash: &Hash32,
+        max_bytes: usize,
+    ) -> Option<Result<Vec<u8>, usize>> {
+        if !self.has_block(hash) {
+            return None;
+        }
+        self.store
+            .get_block_raw_within(hash, max_bytes)
+            .ok()
+            .flatten()
+    }
+
+    /// Number of raw block bodies currently stored in `BLOCKS_TABLE`.
+    pub fn stored_block_count(&self) -> usize {
+        self.store.stored_block_count().unwrap_or(0)
+    }
+
+    /// Garbage-collect stale non-active side-branch entries in `BLOCKS_TABLE` below `below_height`.
+    pub fn gc_stale_side_branches(&self, below_height: u64) -> Result<usize, ChainError> {
+        Ok(self.store.gc_stale_side_branches(below_height)?)
+    }
+
+    /// Returns `true` iff `hash` is a validated header on our current best-header chain whose
+    /// full body has not yet been staged or body-validated.
+    pub fn is_missing_on_best_header_chain(&self, hash: &Hash32) -> bool {
+        let Ok(Some(entry)) = self.store.get_header_entry(hash) else {
+            return false;
+        };
+        if entry.has_body() || entry.is_body_validated() {
+            return false;
+        }
+        self.store
+            .get_best_header_hash_at(entry.height)
+            .ok()
+            .flatten()
+            == Some(*hash)
     }
 
     pub fn get_block_by_height(&self, height: u64) -> Option<Block> {
@@ -974,15 +1039,69 @@ impl ChainState {
         self.store.get_utxo(op).ok().flatten()
     }
 
+    /// Fallible query returning active UTXOs belonging to any address hash in `addrs` via the
+    /// indexed `redb` lookup. An empty `addrs` slice returns all active UTXOs.
+    /// Propagates underlying `StorageError`s instead of silently returning an empty list.
+    pub fn try_utxos_for_addresses(
+        &self,
+        addrs: &[Hash32],
+    ) -> Result<Vec<(OutPoint, Utxo)>, StorageError> {
+        self.store.utxos_for_addresses(addrs)
+    }
+
     /// Query active UTXOs belonging to any address hash in `addrs` via the indexed `redb` lookup.
     /// An empty `addrs` slice returns all active UTXOs.
     pub fn utxos_for_addresses(&self, addrs: &[Hash32]) -> Vec<(OutPoint, Utxo)> {
-        self.store.utxos_for_addresses(addrs).unwrap_or_default()
+        self.try_utxos_for_addresses(addrs).unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
     // Mempool accessors
     // -----------------------------------------------------------------------
+
+    /// Select up to `max_count` eligible mempool transactions for periodic P2P rebroadcast
+    /// without cloning the entire mempool:
+    /// - Excludes `exclude_txids` (e.g. Dandelion++ stem-pool transactions) BEFORE taking the batch.
+    /// - Filters to entries at least `min_age` old (`now - received_at >= min_age`).
+    /// - Picks the oldest-rebroadcast entries first (`last_rebroadcast_at = None` before `Some(t)`,
+    ///   tie-broken by `received_at`, then `txid`) by reference under lock.
+    /// - Updates `last_rebroadcast_at = Some(now)` on and clones ONLY the selected `<= max_count` txs.
+    pub fn take_mempool_rebroadcast_batch(
+        &mut self,
+        now: Instant,
+        min_age: Duration,
+        exclude_txids: &HashSet<Hash32>,
+        max_count: usize,
+    ) -> Vec<Transaction> {
+        if max_count == 0 || self.mempool.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(Option<Instant>, Instant, Hash32)> = self
+            .mempool
+            .iter()
+            .filter(|(txid, entry)| {
+                !exclude_txids.contains(*txid)
+                    && now.saturating_duration_since(entry.received_at) >= min_age
+            })
+            .map(|(txid, entry)| (entry.last_rebroadcast_at, entry.received_at, *txid))
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        if candidates.len() > max_count {
+            candidates.select_nth_unstable(max_count);
+            candidates.truncate(max_count);
+        }
+        candidates.sort_unstable();
+        let mut selected = Vec::with_capacity(candidates.len());
+        for (_, _, txid) in candidates {
+            if let Some(entry) = self.mempool.get_mut(&txid) {
+                entry.last_rebroadcast_at = Some(now);
+                selected.push(entry.tx.clone());
+            }
+        }
+        selected
+    }
 
     pub fn mempool_txs(&self) -> Vec<Transaction> {
         self.mempool.values().map(|e| e.tx.clone()).collect()
@@ -1002,6 +1121,25 @@ impl ChainState {
 
     pub fn mempool_contains(&self, txid: &Hash32) -> bool {
         self.mempool.contains_key(txid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_insert_mempool_entry(&mut self, tx: Transaction, received_at: Instant) {
+        let txid = tx.txid();
+        let size = tx.to_bytes().len();
+        self.mempool_bytes = self.mempool_bytes.saturating_add(size);
+        self.mempool.insert(
+            txid,
+            MempoolEntry {
+                tx,
+                fee: 1_000,
+                size,
+                spent_utxos: Vec::new(),
+                received_at,
+                last_rebroadcast_at: None,
+                verified_alt_wtxids: Vec::new(),
+            },
+        );
     }
 
     /// Return all active 0-conf double-spend proofs currently tracked for unspent outpoints.
@@ -1274,7 +1412,7 @@ impl ChainState {
             }
             if let Ok(Some(hash)) = self.store.get_best_header_hash_at(h) {
                 if let Ok(Some(entry)) = self.store.get_header_entry(&hash) {
-                    if !entry.is_body_validated() {
+                    if !entry.has_body() && !entry.is_body_validated() {
                         missing.push((h, hash));
                     }
                 }
@@ -1929,6 +2067,17 @@ impl ChainState {
         let (fee, spent_utxos) = Self::check_tx_without_sigs(params, tx, spend_height, lookup)?;
         Self::verify_tx_sigs(tx, &spent_utxos)?;
         Ok(fee)
+    }
+
+    /// Run signature verification inside `catch_unwind` so a panic in the single-threaded (`< 4`
+    /// jobs) path maps cleanly to `ChainError::InvalidTx` instead of unwinding through and
+    /// poisoning the `Mutex<ChainState>` (matching the multi-threaded `>= 4`-job worker branch).
+    fn catch_sig_verify_panic<F>(f: F) -> Result<(), ChainError>
+    where
+        F: FnOnce() -> Result<(), ChainError>,
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .map_err(|_| ChainError::InvalidTx("signature verification panicked".into()))?
     }
 
     /// Verify every compressed SQIsign Round-3 signature (single-sig and M-of-N multisig) over
@@ -2953,6 +3102,7 @@ impl ChainState {
                 size,
                 spent_utxos,
                 received_at: Instant::now(),
+                last_rebroadcast_at: None,
                 verified_alt_wtxids: Vec::new(),
             },
         );
@@ -3164,6 +3314,7 @@ impl ChainState {
                 size,
                 spent_utxos,
                 received_at: Instant::now(),
+                last_rebroadcast_at: None,
                 verified_alt_wtxids: Vec::new(),
             },
         );
@@ -3265,17 +3416,17 @@ impl ChainState {
 
         let existing = self.store.get_header_entry(&hash)?;
         if let Some(ref e) = existing {
-            if e.is_body_validated() {
+            if e.is_body_validated() || (e.has_body() && e.cum_work <= self.tip_entry.cum_work) {
                 return Err(ChainError::DuplicateBlock);
             }
         }
 
-        // Parent must exist and already have a validated full block body.
+        // Parent must exist and have a validated (or headers-first staged) full block body.
         let parent = self
             .store
             .get_header_entry(&block.header.prev_hash)?
             .ok_or(ChainError::UnknownParent)?;
-        if !parent.is_body_validated() {
+        if !parent.is_body_validated() && !parent.has_body() {
             return Err(ChainError::UnknownParent);
         }
 
@@ -3322,6 +3473,7 @@ impl ChainState {
 
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
         let mut confirmed_txids: Vec<Hash32> = Vec::new();
+        let mut staged_only = false;
         let active_update = if extends_tip {
             // Fast path: directly extend the active tip with zero UTXO cloning.
             let mut overlay = UtxoOverlay::new(&self.store);
@@ -3358,13 +3510,14 @@ impl ChainState {
                     utxos_removed,
                     utxos_added,
                     txindex_update,
+                    validated_side_hashes: Vec::new(),
                 })
             } else {
                 None
             }
         } else {
-            // Side branch or reorg: roll back active tip to common ancestor via undo logs,
-            // then replay side branch blocks up to `block` on `UtxoOverlay`.
+            // Side branch or reorg: compute fork path using cheap header-only lookups first
+            // before touching UNDO_TABLE, UtxoOverlay, SQIsign replay, or BLOCKS_TABLE.
             let (fork_height, rollback_hashes, side_hashes) = self.find_reorg_path(parent.hash)?;
 
             if !rollback_hashes.is_empty() && fork_height + 1 < self.pruned_below_height {
@@ -3374,22 +3527,72 @@ impl ChainState {
                 });
             }
 
-            let mut overlay = UtxoOverlay::new(&self.store);
-            let mut txindex_removed: Vec<Hash32> = Vec::new();
-            let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
-
-            // Roll back active blocks from current tip down to fork_height + 1.
-            for rb_hash in &rollback_hashes {
-                let undo = self
+            let on_heavier_best_header_chain = self.best_header_entry.cum_work
+                > self.tip_entry.cum_work
+                && self
                     .store
-                    .get_undo(rb_hash)?
-                    .ok_or(ChainError::PrunedReorg {
-                        fork_height,
-                        pruned_below: self.pruned_below_height,
-                    })?;
-                overlay.rollback(&undo)?;
-                if became_tip {
-                    if let Some(old_blk) = self.store.get_block(rb_hash)? {
+                    .get_best_header_hash_at(height)?
+                    .is_some_and(|h| h == hash);
+
+            if !became_tip && on_heavier_best_header_chain {
+                // Headers-first reorg in progress: this block lies on a PoW-verified competing
+                // header chain whose tip already outweighs our active tip. Stage its raw body
+                // (`FLAG_HAS_BODY` without `FLAG_BODY_VALIDATED`) so we perform ONE linear
+                // rollback + validation pass when the winning tip block arrives instead of
+                // O(k^2) repeated rollbacks/SQIsign replays on every intermediate block.
+                staged_only = true;
+                None
+            } else {
+                if !became_tip {
+                    let fork_depth = rollback_hashes.len() as u64;
+                    let fork_work = self
+                        .store
+                        .get_active_hash_at(fork_height)?
+                        .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
+                        .map(|e| e.cum_work)
+                        .unwrap_or(U256::ZERO);
+                    let cmp_height = height.min(self.tip_entry.height);
+                    let active_cmp_work = self
+                        .store
+                        .get_active_hash_at(cmp_height)?
+                        .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
+                        .map(|e| e.cum_work)
+                        .unwrap_or(self.tip_entry.cum_work);
+                    let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
+                    let side_work_since_fork = cum_work.saturating_sub(fork_work);
+                    let competitive_work = side_work_since_fork
+                        .saturating_add(side_work_since_fork)
+                        >= active_work_since_fork;
+                    let in_shallow_window = fork_depth <= MAX_SHALLOW_SIDE_BRANCH_DEPTH
+                        && (side_hashes.len() as u64) < MAX_SHALLOW_SIDE_BRANCH_DEPTH
+                        && competitive_work
+                        && parent.is_body_validated();
+                    if !in_shallow_window {
+                        return Err(ChainError::LowWorkSideBranch { fork_depth });
+                    }
+                }
+
+                let mut overlay = UtxoOverlay::new(&self.store);
+                let mut txindex_removed: Vec<Hash32> = Vec::new();
+                let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
+
+                // Roll back active blocks from current tip down to fork_height + 1.
+                for rb_hash in &rollback_hashes {
+                    let undo = self
+                        .store
+                        .get_undo(rb_hash)?
+                        .ok_or(ChainError::PrunedReorg {
+                            fork_height,
+                            pruned_below: self.pruned_below_height,
+                        })?;
+                    overlay.rollback(&undo)?;
+                    if became_tip {
+                        let old_blk = self.store.get_block(rb_hash)?.ok_or_else(|| {
+                            StorageError::Corrupt(format!(
+                                "missing active block body {} during reorg rollback",
+                                hex::encode(rb_hash)
+                            ))
+                        })?;
                         if self.txindex {
                             for tx in &old_blk.transactions {
                                 txindex_removed.push(tx.txid());
@@ -3400,88 +3603,109 @@ impl ChainState {
                         }
                     }
                 }
-            }
 
-            // Replay side-branch blocks from fork_height + 1 up to parent.
-            let mut active_height_updates = Vec::with_capacity(side_hashes.len() + 1);
-            let mut undo_entries = Vec::with_capacity(side_hashes.len() + 1);
-            for (idx, shash) in side_hashes.iter().enumerate() {
-                let sh = fork_height + 1 + idx as u64;
-                let sblk = self
-                    .store
-                    .get_block(shash)?
-                    .ok_or_else(|| ChainError::PrunedReorg {
-                        fork_height,
-                        pruned_below: self.pruned_below_height,
-                    })?;
-                let su = Self::apply_block_txs_overlay(&self.params, &sblk, sh, &mut overlay)?;
+                // Replay side-branch blocks from fork_height + 1 up to parent.
+                let mut active_height_updates = Vec::with_capacity(side_hashes.len() + 1);
+                let mut undo_entries = Vec::with_capacity(side_hashes.len() + 1);
+                for (idx, shash) in side_hashes.iter().enumerate() {
+                    let sh = fork_height + 1 + idx as u64;
+                    let sblk =
+                        self.store
+                            .get_block(shash)?
+                            .ok_or_else(|| ChainError::PrunedReorg {
+                                fork_height,
+                                pruned_below: self.pruned_below_height,
+                            })?;
+                    let su = match Self::apply_block_txs_overlay(
+                        &self.params,
+                        &sblk,
+                        sh,
+                        &mut overlay,
+                    ) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                                self.mark_header_invalid(*shash)?;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if became_tip {
+                        confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
+                        if self.txindex {
+                            for (i, tx) in sblk.transactions.iter().enumerate() {
+                                txindex_added.push((tx.txid(), sh, i as u32));
+                            }
+                        }
+                    }
+                    active_height_updates.push((sh, *shash));
+                    undo_entries.push((*shash, su));
+                }
+
+                // Validate & apply the incoming block itself.
+                let new_undo =
+                    match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)
+                    {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                                self.mark_header_invalid(hash)?;
+                            }
+                            return Err(e);
+                        }
+                    };
                 if became_tip {
-                    confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
+                    confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                     if self.txindex {
-                        for (i, tx) in sblk.transactions.iter().enumerate() {
-                            txindex_added.push((tx.txid(), sh, i as u32));
+                        for (i, tx) in block.transactions.iter().enumerate() {
+                            txindex_added.push((tx.txid(), height, i as u32));
                         }
                     }
                 }
-                active_height_updates.push((sh, *shash));
-                undo_entries.push((*shash, su));
-            }
+                active_height_updates.push((height, hash));
+                undo_entries.push((hash, new_undo));
 
-            // Validate & apply the incoming block itself.
-            let new_undo =
-                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
-                            self.mark_header_invalid(hash)?;
-                        }
-                        return Err(e);
-                    }
-                };
-            if became_tip {
-                confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
-                if self.txindex {
-                    for (i, tx) in block.transactions.iter().enumerate() {
-                        txindex_added.push((tx.txid(), height, i as u32));
-                    }
-                }
-            }
-            active_height_updates.push((height, hash));
-            undo_entries.push((hash, new_undo));
-
-            if became_tip {
-                let (utxos_removed, utxos_added) = overlay.into_diff();
-                let txindex_update = if self.txindex {
-                    Some((txindex_removed, txindex_added))
+                if became_tip {
+                    let (utxos_removed, utxos_added) = overlay.into_diff();
+                    let txindex_update = if self.txindex {
+                        Some((txindex_removed, txindex_added))
+                    } else {
+                        None
+                    };
+                    Some(ActiveChainUpdate {
+                        old_tip_height: self.tip_entry.height,
+                        new_tip_hash: hash,
+                        new_tip_height: height,
+                        active_height_updates,
+                        undo_entries,
+                        utxos_removed,
+                        utxos_added,
+                        txindex_update,
+                        validated_side_hashes: side_hashes,
+                    })
                 } else {
                     None
-                };
-                Some(ActiveChainUpdate {
-                    old_tip_height: self.tip_entry.height,
-                    new_tip_hash: hash,
-                    new_tip_height: height,
-                    active_height_updates,
-                    undo_entries,
-                    utxos_removed,
-                    utxos_added,
-                    txindex_update,
-                })
-            } else {
-                None
+                }
             }
         };
 
+        let entry_flags = if staged_only {
+            FLAG_HAS_BODY
+        } else {
+            FLAG_HAS_BODY | FLAG_BODY_VALIDATED
+        };
         let stored_entry = StoredHeaderEntry {
             height,
             hash,
             cum_work,
             header: block.header.clone(),
-            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+            flags: entry_flags,
         };
 
         // On equal-work ties, prefer a body-validated block over a header-only entry so an honest
         // block immediately displaces a withheld or unvalidated header at the same work.
-        let became_best_header = hash != self.best_header_entry.hash
+        let became_best_header = !staged_only
+            && hash != self.best_header_entry.hash
             && (cum_work > self.best_header_entry.cum_work
                 || (cum_work == self.best_header_entry.cum_work
                     && !self.best_header_body_validated));
@@ -3505,7 +3729,7 @@ impl ChainState {
         if became_best_header {
             self.best_header_entry = stored_entry.clone().into();
             self.best_header_body_validated = true;
-        } else if hash == self.best_header_entry.hash {
+        } else if !staged_only && hash == self.best_header_entry.hash {
             self.best_header_body_validated = true;
         }
         if became_tip {
@@ -3628,9 +3852,12 @@ impl ChainState {
             .unwrap_or(1)
             .min(sig_jobs.len());
         if workers <= 1 || sig_jobs.len() < 4 {
-            for (tx, spent_utxos) in &sig_jobs {
-                Self::verify_tx_sigs(tx, spent_utxos)?;
-            }
+            Self::catch_sig_verify_panic(|| {
+                for (tx, spent_utxos) in &sig_jobs {
+                    Self::verify_tx_sigs(tx, spent_utxos)?;
+                }
+                Ok(())
+            })?;
         } else {
             let chunk_size = sig_jobs.len().div_ceil(workers);
             let first_err: Result<(), ChainError> = thread::scope(|s| {
@@ -5049,5 +5276,223 @@ mod tests {
         // Newly confirmed txids include tx_b from the reorg-connected side block b5!
         assert_eq!(chain_a.take_confirmed_txids(), vec![tx_b_id]);
         assert!(chain_a.take_confirmed_txids().is_empty());
+    }
+
+    #[test]
+    fn sec16_try_seen_addresses_and_try_utxos_for_addresses_return_ok_and_match() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let unseen_hash = [0x55; 32];
+
+        let mut chain = ChainState::new_in_memory(params);
+        for _ in 0..3 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let utxos = chain.try_utxos_for_addresses(&[alice_hash]).unwrap();
+        assert_eq!(utxos.len(), 3);
+        assert_eq!(utxos, chain.utxos_for_addresses(&[alice_hash]));
+
+        // Add an unconfirmed mempool tx paying bob_hash; try_seen_addresses includes both.
+        let mut sorted = utxos;
+        sorted.sort_by_key(|(op, _)| *op);
+        let tx = alice
+            .build_and_sign_tx(&[sorted[0].clone()], bob_hash, 50_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx).unwrap();
+
+        let seen = chain
+            .try_seen_addresses(&[alice_hash, bob_hash, unseen_hash])
+            .unwrap();
+        assert_eq!(seen, vec![alice_hash, bob_hash]);
+        assert_eq!(
+            seen,
+            chain.seen_addresses(&[alice_hash, bob_hash, unseen_hash])
+        );
+    }
+
+    #[test]
+    fn sec17_mempool_rebroadcast_batch_rotates_and_excludes_stem_before_limit() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let base = Instant::now();
+        let now = base + Duration::from_secs(600);
+
+        // Insert 80 OLDER stem-pool entries and 150 eligible entries directly into `mempool`.
+        // If stem exclusion happened AFTER `.take(64)`, Tick 1 would return 0 eligible txs!
+        let mut stem_ids = HashSet::new();
+        for i in 0u64..80 {
+            let tx = Transaction::new_coinbase(10_000 + i, [0xAA; 32], 1_000 + i);
+            let txid = tx.txid();
+            stem_ids.insert(txid);
+            chain.mempool.insert(
+                txid,
+                MempoolEntry {
+                    tx,
+                    fee: 1_000,
+                    size: 100,
+                    spent_utxos: Vec::new(),
+                    received_at: base, // oldest of all
+                    last_rebroadcast_at: None,
+                    verified_alt_wtxids: Vec::new(),
+                },
+            );
+        }
+
+        let mut eligible_ids = HashSet::new();
+        for i in 0u64..150 {
+            let tx = Transaction::new_coinbase(20_000 + i, [0xBB; 32], 2_000 + i);
+            let txid = tx.txid();
+            eligible_ids.insert(txid);
+            chain.mempool.insert(
+                txid,
+                MempoolEntry {
+                    tx,
+                    fee: 1_000,
+                    size: 100,
+                    spent_utxos: Vec::new(),
+                    received_at: base + Duration::from_secs(100 + i),
+                    last_rebroadcast_at: None,
+                    verified_alt_wtxids: Vec::new(),
+                },
+            );
+        }
+
+        // Also insert 10 fresh (< 60s old) entries that must NOT be selected.
+        let mut fresh_ids = HashSet::new();
+        for i in 0u64..10 {
+            let tx = Transaction::new_coinbase(30_000 + i, [0xCC; 32], 3_000 + i);
+            let txid = tx.txid();
+            fresh_ids.insert(txid);
+            chain.mempool.insert(
+                txid,
+                MempoolEntry {
+                    tx,
+                    fee: 1_000,
+                    size: 100,
+                    spent_utxos: Vec::new(),
+                    received_at: now - Duration::from_secs(10),
+                    last_rebroadcast_at: None,
+                    verified_alt_wtxids: Vec::new(),
+                },
+            );
+        }
+
+        let t1 = now;
+        let b1 = chain.take_mempool_rebroadcast_batch(t1, Duration::from_secs(60), &stem_ids, 64);
+        assert_eq!(b1.len(), 64);
+        let s1: HashSet<Hash32> = b1.iter().map(|t| t.txid()).collect();
+        assert!(s1.is_disjoint(&stem_ids), "stem txs must be excluded");
+        assert!(s1.is_disjoint(&fresh_ids), "fresh txs must be excluded");
+        for id in &s1 {
+            assert_eq!(chain.mempool[id].last_rebroadcast_at, Some(t1));
+        }
+        // Unselected eligible entries still have `last_rebroadcast_at == None`.
+        let untouched_count = eligible_ids
+            .iter()
+            .filter(|id| chain.mempool[*id].last_rebroadcast_at.is_none())
+            .count();
+        assert_eq!(untouched_count, 150 - 64);
+
+        let t2 = t1 + Duration::from_secs(5);
+        let b2 = chain.take_mempool_rebroadcast_batch(t2, Duration::from_secs(60), &stem_ids, 64);
+        assert_eq!(b2.len(), 64);
+        let s2: HashSet<Hash32> = b2.iter().map(|t| t.txid()).collect();
+        assert!(s2.is_disjoint(&s1), "tick 2 must pick unseen entries first");
+
+        let t3 = t2 + Duration::from_secs(5);
+        let b3 = chain.take_mempool_rebroadcast_batch(t3, Duration::from_secs(60), &stem_ids, 64);
+        assert_eq!(b3.len(), 64);
+        let s3: HashSet<Hash32> = b3.iter().map(|t| t.txid()).collect();
+
+        // Across 3 consecutive ticks, all 150 eligible txs are covered with zero stem/fresh leaks.
+        let mut union: HashSet<Hash32> = HashSet::new();
+        union.extend(&s1);
+        union.extend(&s2);
+        union.extend(&s3);
+        assert_eq!(union, eligible_ids);
+    }
+
+    #[test]
+    fn sec29_reorg_rollback_fails_closed_when_active_block_body_missing() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+        let miner_a = [0x11; 32];
+        let miner_b = [0x22; 32];
+
+        let mut chain_a = ChainState::new_in_memory(params);
+        let mut chain_b = ChainState::new_in_memory(params);
+
+        // Shared history: heights 1..=2.
+        for _ in 0..2 {
+            let (blk, _, _) = chain_a.mine_one_block(miner_a, &mut pow).unwrap();
+            chain_b.add_block(blk, &mut pow).unwrap();
+        }
+        // Active tip on chain_a advances to height 3.
+        let (blk3_a, _, _) = chain_a.mine_one_block(miner_a, &mut pow).unwrap();
+        let blk3_a_hash = blk3_a.header.block_hash();
+
+        // Corrupt chain_a storage by deleting active block 3's raw body while keeping its undo log.
+        chain_a.store.test_delete_block_body(&blk3_a_hash);
+
+        // Competing heavier chain on chain_b: heights 3 & 4.
+        let (blk3_b, _, _) = chain_b.mine_one_block(miner_b, &mut pow).unwrap();
+        let (blk4_b, _, _) = chain_b.mine_one_block(miner_b, &mut pow).unwrap();
+
+        // Staging/adding blk3_b (equal work, !became_tip) succeeds; blk4_b triggers became_tip
+        // rollback of blk3_a and MUST fail closed with StorageError::Corrupt!
+        let _ = chain_a.add_block(blk3_b, &mut pow);
+        let err = chain_a
+            .add_block(blk4_b, &mut pow)
+            .expect_err("reorg rollback with missing active block body must return Corrupt");
+        assert!(
+            matches!(err, ChainError::Storage(StorageError::Corrupt(_))),
+            "expected ChainError::Storage(StorageError::Corrupt), got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn sec30_catch_sig_verify_panic_maps_to_invalid_tx_without_poisoning_mutex() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain_lock = std::sync::Mutex::new(ChainState::new_in_memory(params));
+        {
+            let _guard = chain_lock.lock().unwrap();
+            let err = ChainState::catch_sig_verify_panic(|| -> Result<(), ChainError> {
+                panic!("synthetic verifier panic in <4-job path");
+            })
+            .expect_err("panic must be mapped to ChainError::InvalidTx");
+            assert!(
+                matches!(err, ChainError::InvalidTx(ref msg) if msg.contains("panicked")),
+                "unexpected error variant: {err:?}"
+            );
+        }
+        assert!(
+            !chain_lock.is_poisoned(),
+            "Mutex<ChainState> must remain unpoisoned after caught verifier panic"
+        );
+
+        // Also confirm the normal `< 4`-job signature verification path validates signed txs cleanly.
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x66; 32];
+        let mut chain = chain_lock.lock().unwrap();
+        for _ in 0..4 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx1 = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let tx2 = alice
+            .build_and_sign_tx(&[utxos[1].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx1).unwrap();
+        chain.add_to_mempool(tx2).unwrap();
+        let (blk, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(blk.transactions.len(), 3); // coinbase + 2 signed txs (< 4 jobs)
     }
 }

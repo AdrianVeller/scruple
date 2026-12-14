@@ -655,9 +655,17 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
             "IPv4-mapped untrusted neighbor in same /16 MUST remain rejected"
         );
 
-        // DNS-expanded candidates on the same /16 are non-explicit and do NOT weaken enforcement.
+        // SEC-21: On Testnet, non-globally-routable DNS seed results (e.g. RFC-1918 LAN IPs)
+        // are rejected by `enqueue_resolved_dns_addrs`, while globally routable DNS candidates
+        // are enqueued as non-explicit peers (preserving `/16` enforcement).
         let dns_same_slash16 = SocketAddr::new(same_slash16_neighbor, 28333);
-        assert_eq!(ctx_a.enqueue_resolved_dns_addrs(&[dns_same_slash16]), 1);
+        let expected_added = usize::from(is_globally_routable_ip(same_slash16_neighbor));
+        assert_eq!(
+            ctx_a.enqueue_resolved_dns_addrs(&[dns_same_slash16]),
+            expected_added
+        );
+        let dns_routable = SocketAddr::new(diff_slash16, 28333);
+        assert_eq!(ctx_a.enqueue_resolved_dns_addrs(&[dns_routable]), 1);
         assert!(
             !ctx_a.can_add_outbound_ip(same_slash16_neighbor),
             "DNS-resolved peer in same /16 must remain non-explicit and blocked"
@@ -701,6 +709,7 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
         max_blocks: Some(1),
         poll_interval: Duration::from_millis(300),
         stats_interval: Duration::from_secs(1),
+        idle: None,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stats = run_continuous_miner(&cfg, stop).expect("run_continuous_miner failed");

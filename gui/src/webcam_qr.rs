@@ -510,21 +510,35 @@ fn decode_qr_for_live_frame(width: usize, height: usize, luma: &[u8], seq: u64) 
 
 /// Extract full-resolution luma from a `YUYV` 4:2:2 buffer and build a downsampled,
 /// horizontally mirrored `egui::ColorImage` preview.
+///
+/// `stride` is the V4L2 `bytesperline` (row pitch in bytes, which may include padding beyond
+/// `width * 2`). Returns `None` (never panics) for odd/too-small widths, a stride shorter
+/// than one row of pixels, or a buffer shorter than `height * stride`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn yuyv_to_luma_and_mirrored_preview(
     width: usize,
     height: usize,
+    stride: usize,
     yuyv: &[u8],
     max_preview_w: usize,
 ) -> Option<(Vec<u8>, ColorImage)> {
-    let needed = width.checked_mul(height)?.checked_mul(2)?;
-    if width < 2 || height == 0 || yuyv.len() < needed {
+    // YUYV packs pixel pairs as [Y0 U Y1 V]; an odd width would leave the last pixel without
+    // its chroma pair and index past the row (`base + 3`).
+    if width < 2 || !width.is_multiple_of(2) || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(2)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let needed = height.checked_mul(stride)?;
+    if yuyv.len() < needed {
         return None;
     }
 
     let mut luma = Vec::with_capacity(width * height);
-    for i in 0..(width * height) {
-        luma.push(yuyv[i * 2]);
+    for row in yuyv.chunks_exact(stride).take(height) {
+        luma.extend(row[..row_bytes].iter().step_by(2));
     }
 
     let step = (width / max_preview_w.max(1)).max(1);
@@ -534,7 +548,7 @@ pub fn yuyv_to_luma_and_mirrored_preview(
 
     for py in 0..ph {
         let sy = (py * step).min(height - 1);
-        let row_base = sy * width * 2;
+        let row_base = sy * stride;
         for px in 0..pw {
             // Mirror horizontally for intuitive alignment when holding a phone up to the screen.
             let sx = width - 1 - ((px * step).min(width - 1));
@@ -599,18 +613,27 @@ pub fn mjpg_to_luma_and_mirrored_preview(
 }
 
 /// Convert an 8-bit `GREY` frame into luma + mirrored preview.
+///
+/// `stride` is the V4L2 `bytesperline` (row pitch, `>= width`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn grey_to_luma_and_mirrored_preview(
     width: usize,
     height: usize,
+    stride: usize,
     grey: &[u8],
     max_preview_w: usize,
 ) -> Option<(Vec<u8>, ColorImage)> {
-    let needed = width.checked_mul(height)?;
-    if width == 0 || height == 0 || grey.len() < needed {
+    if width == 0 || height == 0 || stride < width {
         return None;
     }
-    let luma = grey[..needed].to_vec();
+    let needed = height.checked_mul(stride)?;
+    if grey.len() < needed {
+        return None;
+    }
+    let mut luma = Vec::with_capacity(width.checked_mul(height)?);
+    for row in grey.chunks_exact(stride).take(height) {
+        luma.extend_from_slice(&row[..width]);
+    }
     let step = (width / max_preview_w.max(1)).max(1);
     let pw = (width / step).max(1);
     let ph = (height / step).max(1);
@@ -1029,7 +1052,9 @@ mod linux_v4l2 {
     // completely onto the single capture thread (never shared across threads).
     unsafe impl Send for V4l2StreamGuard {}
 
-    fn negotiate_format(fd: libc::c_int) -> Result<(u32, usize, usize), String> {
+    /// Returns `(pixelformat, width, height, bytesperline)`; `bytesperline` falls back to the
+    /// tightly packed row size when the driver reports 0.
+    fn negotiate_format(fd: libc::c_int) -> Result<(u32, usize, usize, usize), String> {
         // Prefer 1080p MJPG first for crisp dense QR modules on laptop webcams, then fall back.
         let candidates = [
             (PIX_MJPG, 1920u32, 1080u32),
@@ -1051,11 +1076,18 @@ mod linux_v4l2 {
                     && actual.width > 0
                     && actual.height > 0
                 {
-                    return Ok((
-                        actual.pixelformat,
-                        actual.width as usize,
-                        actual.height as usize,
-                    ));
+                    let width = actual.width as usize;
+                    let packed = match actual.pixelformat {
+                        PIX_YUYV => width.saturating_mul(2),
+                        PIX_GREY => width,
+                        _ => 0,
+                    };
+                    let stride = if actual.bytesperline == 0 {
+                        packed
+                    } else {
+                        actual.bytesperline as usize
+                    };
+                    return Ok((actual.pixelformat, width, actual.height as usize, stride));
                 }
             }
         }
@@ -1068,7 +1100,7 @@ mod linux_v4l2 {
     ) -> Result<WebcamQrScanner, String> {
         // Quick upfront probe so errors surface immediately to the UI before spawning the thread.
         let fd = open_device(device_path)?;
-        let (pixfmt, width, height) = match negotiate_format(fd) {
+        let (pixfmt, width, height, stride) = match negotiate_format(fd) {
             Ok(v) => v,
             Err(e) => {
                 unsafe { libc::close(fd) };
@@ -1209,6 +1241,7 @@ mod linux_v4l2 {
                             PIX_YUYV => yuyv_to_luma_and_mirrored_preview(
                                 width,
                                 height,
+                                stride,
                                 raw_slice,
                                 PREVIEW_MAX_WIDTH,
                             )
@@ -1216,6 +1249,7 @@ mod linux_v4l2 {
                             PIX_GREY => grey_to_luma_and_mirrored_preview(
                                 width,
                                 height,
+                                stride,
                                 raw_slice,
                                 PREVIEW_MAX_WIDTH,
                             )
@@ -1470,7 +1504,7 @@ mod tests {
             yuyv.push(128);
         }
         let (extracted, preview) =
-            yuyv_to_luma_and_mirrored_preview(w, h, &yuyv, 200).expect("yuyv decode");
+            yuyv_to_luma_and_mirrored_preview(w, h, w * 2, &yuyv, 200).expect("yuyv decode");
         assert_eq!(extracted, luma);
         assert!(preview.resolution()[0] <= 200);
         assert_eq!(
@@ -1481,6 +1515,59 @@ mod tests {
         // Corrupt / truncated MJPG MUST return None and never panic.
         assert!(mjpg_to_luma_and_mirrored_preview(&[], 200).is_none());
         assert!(mjpg_to_luma_and_mirrored_preview(&[0xff, 0xd8, 0xff, 0x00, 0x12], 200).is_none());
+    }
+
+    #[test]
+    fn sec27_yuyv_rejects_odd_width_and_short_stride_without_panicking() {
+        // Odd width = 3: previously indexed `yuyv[base + 3]` out of bounds.
+        let buf = vec![128u8; 3 * 2 * 4 + 64];
+        for max_w in [1usize, 2, 3, 200] {
+            assert!(yuyv_to_luma_and_mirrored_preview(3, 4, 6, &buf, max_w).is_none());
+            assert!(yuyv_to_luma_and_mirrored_preview(5, 1, 10, &buf, max_w).is_none());
+        }
+        assert!(yuyv_to_luma_and_mirrored_preview(1, 4, 2, &buf, 200).is_none());
+        // Stride shorter than width * 2.
+        assert!(yuyv_to_luma_and_mirrored_preview(4, 2, 7, &buf, 200).is_none());
+        // Buffer shorter than height * stride.
+        assert!(yuyv_to_luma_and_mirrored_preview(4, 4, 16, &[0u8; 63], 200).is_none());
+        // Overflowing dimensions are rejected, not wrapped.
+        assert!(yuyv_to_luma_and_mirrored_preview(2, usize::MAX, usize::MAX, &buf, 200).is_none());
+        // GREY: stride < width and short buffers are rejected.
+        assert!(grey_to_luma_and_mirrored_preview(4, 2, 3, &buf, 200).is_none());
+        assert!(grey_to_luma_and_mirrored_preview(4, 4, 8, &[0u8; 31], 200).is_none());
+    }
+
+    #[test]
+    fn sec27_padded_bytesperline_stride_is_honoured() {
+        let (w, h, luma) = render_qr_luma("xslms1:test:stride", 4, 4);
+        // YUYV with 24 bytes of per-row padding filled with garbage.
+        let stride = w * 2 + 24;
+        let mut yuyv = Vec::with_capacity(stride * h);
+        for row in luma.chunks_exact(w) {
+            for &y in row {
+                yuyv.push(y);
+                yuyv.push(128);
+            }
+            yuyv.extend(std::iter::repeat_n(0xAAu8, 24));
+        }
+        let (extracted, preview) =
+            yuyv_to_luma_and_mirrored_preview(w, h, stride, &yuyv, 200).expect("padded yuyv");
+        assert_eq!(extracted, luma);
+        assert!(preview.resolution()[0] <= 200);
+        assert_eq!(
+            decode_qr_from_luma(w, h, &extracted).as_deref(),
+            Some("xslms1:test:stride")
+        );
+
+        // GREY with 13 bytes of per-row padding.
+        let gstride = w + 13;
+        let mut grey = Vec::with_capacity(gstride * h);
+        for row in luma.chunks_exact(w) {
+            grey.extend_from_slice(row);
+            grey.extend(std::iter::repeat_n(0x55u8, 13));
+        }
+        let (gl, _) = grey_to_luma_and_mirrored_preview(w, h, gstride, &grey, 200).expect("grey");
+        assert_eq!(gl, luma);
     }
 
     #[test]

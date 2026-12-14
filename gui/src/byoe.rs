@@ -8,6 +8,45 @@ use scruple::wallet::{
 
 pub const TARGET_ENTROPY_BITS: f64 = 256.0;
 pub const MIN_FREEFORM_BYTES_PURE: usize = 32;
+/// Below this estimate freeform text is flagged as weak even when mixed with OS RNG.
+pub const WEAK_FREEFORM_BITS: f64 = 128.0;
+
+/// Conservative entropy estimate (in bits) for user-typed freeform text.
+///
+/// Uses the empirical per-character Shannon entropy `H` of the input, multiplied by the
+/// smaller of the character count and the number of distinct overlapping bigrams (+1), so
+/// that repeated characters (`"aaaa…"` → 0 bits) and repeated patterns (`"abcabc…"`) are
+/// not credited as fresh entropy. Capped at [`TARGET_ENTROPY_BITS`]. This is an upper-bound
+/// style heuristic, never a guarantee — human text is far more predictable than its
+/// character frequencies suggest.
+pub fn estimate_freeform_text_bits(text: &str) -> f64 {
+    use std::collections::{HashMap, HashSet};
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut freq: HashMap<char, usize> = HashMap::new();
+    for c in &chars {
+        *freq.entry(*c).or_insert(0) += 1;
+    }
+    let n_f = n as f64;
+    let h: f64 = freq
+        .values()
+        .map(|&k| {
+            let p = k as f64 / n_f;
+            -p * p.log2()
+        })
+        .sum();
+    let distinct_bigrams: HashSet<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    let effective_len = n.min(distinct_bigrams.len() + 1) as f64;
+    let bits = (effective_len * h).max(0.0);
+    if bits.is_finite() {
+        bits.min(TARGET_ENTROPY_BITS)
+    } else {
+        0.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntropySource {
@@ -195,19 +234,30 @@ impl ByoeWizardState {
             }
             EntropySource::FreeformText => {
                 let bytes = self.input.len();
+                let bits = estimate_freeform_text_bits(&self.input);
+                let weak = bits < WEAK_FREEFORM_BITS;
                 let ready = if self.mix_os_rng {
                     bytes > 0
                 } else {
-                    bytes >= MIN_FREEFORM_BYTES_PURE
+                    bytes >= MIN_FREEFORM_BYTES_PURE && bits >= TARGET_ENTROPY_BITS
                 };
-                let bits = ((bytes as f64) * 8.0).min(TARGET_ENTROPY_BITS);
                 let msg = if self.mix_os_rng {
-                    format!("{bytes} bytes entered + 256-bit OS RNG")
-                } else if bytes >= MIN_FREEFORM_BYTES_PURE {
-                    format!("{bytes} / {MIN_FREEFORM_BYTES_PURE}+ bytes — ready (deterministic)")
+                    if bytes > 0 && weak {
+                        format!(
+                            "{bytes} bytes (~{bits:.0} bits est., WEAK text) + 256-bit OS RNG — security relies on OS RNG"
+                        )
+                    } else {
+                        format!("{bytes} bytes (~{bits:.0} bits est.) + 256-bit OS RNG")
+                    }
+                } else if ready {
+                    format!("{bytes} bytes (~{bits:.0} bits est.) — ready (deterministic)")
+                } else if bytes > 0 && weak {
+                    format!(
+                        "WEAK: ~{bits:.0} / 256 bits estimated — repeated or low-variety text; add much more random text or enable OS RNG mixing"
+                    )
                 } else {
                     format!(
-                        "{bytes} / {MIN_FREEFORM_BYTES_PURE} bytes minimum in pure deterministic mode"
+                        "~{bits:.0} / 256 bits estimated ({bytes} bytes) — pure deterministic mode needs 256 bits"
                     )
                 };
                 EntropyStatus {
@@ -242,9 +292,19 @@ impl ByoeWizardState {
                     .map(Some)
                     .map_err(|e| e.to_string())
             }
-            EntropySource::FreeformText => entropy_from_text(&self.input, self.mix_os_rng)
-                .map(Some)
-                .map_err(|e| e.to_string()),
+            EntropySource::FreeformText => {
+                if !self.mix_os_rng
+                    && estimate_freeform_text_bits(&self.input) < TARGET_ENTROPY_BITS
+                {
+                    return Err(
+                        "freeform text is too weak for pure deterministic mode (estimated < 256 bits); add more random text or enable OS RNG mixing"
+                            .into(),
+                    );
+                }
+                entropy_from_text(&self.input, self.mix_os_rng)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -329,5 +389,52 @@ mod tests {
         let e1 = wiz.derive_entropy().unwrap().unwrap();
         let e2 = wiz.derive_entropy().unwrap().unwrap();
         assert_ne!(e1, e2);
+    }
+
+    #[test]
+    fn sec31_freeform_repeated_text_is_not_256_bits() {
+        let a32 = "a".repeat(32);
+        assert_eq!(estimate_freeform_text_bits(&a32), 0.0);
+        assert!(estimate_freeform_text_bits(&"ab".repeat(64)) < WEAK_FREEFORM_BITS);
+        assert!(estimate_freeform_text_bits(&"abcdefgh".repeat(40)) < WEAK_FREEFORM_BITS);
+        assert_eq!(estimate_freeform_text_bits(""), 0.0);
+
+        // Pure mode: 32 identical bytes must NOT be accepted or reported as 256 bits.
+        let wiz = ByoeWizardState {
+            source: EntropySource::FreeformText,
+            input: a32.clone(),
+            mix_os_rng: false,
+        };
+        let st = wiz.status();
+        assert!(st.bits < TARGET_ENTROPY_BITS, "bits={}", st.bits);
+        assert!(!st.ready);
+        assert!(st.message.contains("WEAK"), "msg={}", st.message);
+        assert!(wiz.derive_entropy().is_err());
+
+        // Mixed mode is still allowed (OS RNG provides security) but clearly warns.
+        let mixed = ByoeWizardState {
+            source: EntropySource::FreeformText,
+            input: a32,
+            mix_os_rng: true,
+        };
+        let st = mixed.status();
+        assert!(st.ready);
+        assert!(st.message.contains("WEAK"), "msg={}", st.message);
+    }
+
+    #[test]
+    fn sec31_freeform_high_variety_text_can_reach_pure_mode() {
+        let text = "Q7#vL2!mZ9@xR4$kT1%pW8^nB3&cY6*hJ0(dF5)gS-+=_[]{}|;:',.<>/?`~aEiOuMNbVCXzlkjhgfdsqwertyuiop";
+        let bits = estimate_freeform_text_bits(text);
+        assert!(bits >= TARGET_ENTROPY_BITS, "bits={bits}");
+        let wiz = ByoeWizardState {
+            source: EntropySource::FreeformText,
+            input: text.into(),
+            mix_os_rng: false,
+        };
+        assert!(wiz.status().ready);
+        let e1 = wiz.derive_entropy().unwrap().unwrap();
+        let e2 = wiz.derive_entropy().unwrap().unwrap();
+        assert_eq!(e1, e2);
     }
 }

@@ -8,6 +8,7 @@ use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use thiserror::Error;
 
 use crate::crypto::{blake3_domain, Hash32};
+use crate::idle::IdleGate;
 use crate::params::{NetworkParams, LWMA_WINDOW, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH};
 use crate::types::BlockHeader;
 
@@ -178,6 +179,10 @@ impl U256 {
         } else {
             Some(Self(out))
         }
+    }
+
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.sub_checked(rhs).unwrap_or(Self::ZERO)
     }
 
     /// Exact unsigned 256-bit integer division (`self / rhs`).
@@ -554,6 +559,12 @@ impl<B: RxAllocBackend> MinerAllocState<B> {
         }
     }
 
+    fn needs_init(&self, mode: RandomXMode, seed: Hash32) -> bool {
+        self.current_seed != Some(seed)
+            || self.cache.is_none()
+            || (mode == RandomXMode::FullMemory && self.dataset.is_none())
+    }
+
     fn drop_dataset(&mut self) {
         self.dataset = None;
         self.dataset_large_pages = false;
@@ -646,6 +657,7 @@ pub struct RandomXMiner {
     mode: RandomXMode,
     flags: RandomXFlag,
     alloc: MinerAllocState<RealRxBackend>,
+    idle: Option<Arc<IdleGate>>,
 }
 
 impl RandomXMiner {
@@ -655,7 +667,12 @@ impl RandomXMiner {
             mode,
             flags,
             alloc: MinerAllocState::default(),
+            idle: None,
         }
+    }
+
+    pub fn set_idle_gate(&mut self, gate: Option<Arc<IdleGate>>) {
+        self.idle = gate;
     }
 
     pub fn mode(&self) -> RandomXMode {
@@ -683,8 +700,18 @@ impl RandomXMiner {
     /// Ensure the cache (and 2 GB dataset in `FullMemory` mode) is initialized for `seed`.
     /// Attempts OS Large Pages automatically and falls back cleanly to standard pages if unavailable.
     pub fn ensure_seed(&mut self, seed: Hash32) -> Result<(), PowError> {
+        let changed = self.alloc.needs_init(self.mode, seed);
         self.alloc
-            .ensure_seed(self.mode, self.flags, &RealRxBackend, seed)
+            .ensure_seed(self.mode, self.flags, &RealRxBackend, seed)?;
+        if changed {
+            eprintln!(
+                "[randomx] mode={:?} large_pages={} flags={:?}",
+                self.mode,
+                self.using_large_pages(),
+                self.flags
+            );
+        }
+        Ok(())
     }
 
     fn create_worker_vm(&self) -> Result<RandomXVM, PowError> {
@@ -757,7 +784,7 @@ impl RandomXMiner {
         let worker_count = threads.max(1);
         let start_nonce = template_header.nonce;
 
-        if worker_count == 1 {
+        if worker_count == 1 && self.idle.is_none() {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
             let mut hdr_bytes = hdr.to_bytes();
@@ -788,9 +815,11 @@ impl RandomXMiner {
         let flags = self.flags;
         let shared_cache = self.alloc.cache.clone();
         let shared_dataset = self.alloc.dataset.clone();
+        let idle = self.idle.clone();
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
+            let idle_w = idle.clone();
             let cancel_w = Arc::clone(&cancel);
             let found_w = Arc::clone(&found_flag);
             let counter_w = Arc::clone(&hash_counter);
@@ -826,7 +855,15 @@ impl RandomXMiner {
                 };
 
                 let mut hdr_bytes = hdr.to_bytes();
+                if let Some(g) = &idle_w {
+                    g.lower_current_thread_priority();
+                }
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
+                    if let Some(g) = &idle_w {
+                        if !g.wait_until_allowed(worker_idx, worker_count, &[&cancel_w, &found_w]) {
+                            break;
+                        }
+                    }
                     hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                         .copy_from_slice(&hdr.nonce.to_le_bytes());
                     let out = match vm.calculate_hash(&hdr_bytes) {
@@ -995,9 +1032,11 @@ impl RandomXMiner {
         let flags = self.flags;
         let shared_cache = self.alloc.cache.clone();
         let shared_dataset = self.alloc.dataset.clone();
+        let idle = self.idle.clone();
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
+            let idle_w = idle.clone();
             let cancel_w = Arc::clone(&cancel);
             let counter_w = Arc::clone(&hash_counter);
             let best_w = best_diff.clone();
@@ -1046,7 +1085,15 @@ impl RandomXMiner {
                     .map(|b| b.load(Ordering::Relaxed))
                     .unwrap_or(0);
 
+                if let Some(g) = &idle_w {
+                    g.lower_current_thread_priority();
+                }
                 while !cancel_w.load(Ordering::Acquire) {
+                    if let Some(g) = &idle_w {
+                        if !g.wait_until_allowed(worker_idx, worker_count, &[&cancel_w]) {
+                            break;
+                        }
+                    }
                     if let Some(ref d_atom) = live_diff_w {
                         let d = d_atom.load(Ordering::Relaxed);
                         if d > 0 && d != cached_diff {
@@ -1137,7 +1184,9 @@ pub fn mine_header_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idle::PARKED_POLL;
     use crate::params::Network;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn compact_target_roundtrip_and_zero_rejection() {
@@ -1277,6 +1326,164 @@ mod tests {
     }
 
     #[test]
+    fn idle_gate_parks_and_resumes_workers_at_zero_partial_and_full_speed() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = genesis_randomx_seed(&params);
+        let template = BlockHeader {
+            version: 1,
+            prev_hash: [0xaa; 32],
+            merkle_root: [0xbb; 32],
+            timestamp: params.genesis_timestamp + 10,
+            target_bits: 0x1d00ffff,
+            nonce: 0,
+        };
+        let gate = IdleGate::manual(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hashes = Arc::new(AtomicU64::new(0));
+        let (cancel_t, hashes_t, gate_t) =
+            (Arc::clone(&cancel), Arc::clone(&hashes), Arc::clone(&gate));
+        let worker = thread::spawn(move || {
+            let mut miner = RandomXMiner::new(RandomXMode::Light);
+            miner.set_idle_gate(Some(gate_t));
+            miner.mine_header(seed, template, 2, cancel_t, hashes_t)
+        });
+        let wait_for = |what: &str, cond: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !cond() {
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        wait_for("both parked at 0", &|| gate.parked_workers() == 2);
+        assert_eq!(hashes.load(Ordering::Relaxed), 0);
+
+        gate.set_speed_permille(500);
+        wait_for("one parked at 500", &|| gate.parked_workers() == 1);
+        let h = hashes.load(Ordering::Relaxed);
+        wait_for("worker 0 hashes at 500", &|| {
+            hashes.load(Ordering::Relaxed) > h + 3
+        });
+        assert_eq!(gate.parked_workers(), 1);
+
+        gate.set_speed_permille(1000);
+        wait_for("none parked at 1000", &|| gate.parked_workers() == 0);
+        let h = hashes.load(Ordering::Relaxed);
+        wait_for("both hash at 1000", &|| {
+            hashes.load(Ordering::Relaxed) > h + 3
+        });
+
+        gate.set_speed_permille(0);
+        wait_for("both parked again", &|| gate.parked_workers() == 2);
+        let frozen = hashes.load(Ordering::Relaxed);
+        thread::sleep(PARKED_POLL);
+        assert_eq!(hashes.load(Ordering::Relaxed), frozen);
+        assert_eq!(gate.parked_workers(), 2);
+
+        cancel.store(true, Ordering::SeqCst);
+        assert!(worker.join().unwrap().unwrap().is_none());
+        assert_eq!(gate.parked_workers(), 0);
+    }
+
+    #[test]
+    fn block_found_while_sibling_parked_returns_without_waiting_for_load() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = genesis_randomx_seed(&params);
+        let template = BlockHeader {
+            version: 1,
+            prev_hash: [0xaa; 32],
+            merkle_root: [0xbb; 32],
+            timestamp: params.genesis_timestamp + 10,
+            target_bits: params.initial_target_bits,
+            nonce: 0,
+        };
+        let gate = IdleGate::manual(500);
+        assert!(gate.worker_allowed(0, 2) && !gate.worker_allowed(1, 2));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hashes = Arc::new(AtomicU64::new(0));
+        let mut miner = RandomXMiner::new(RandomXMode::Light);
+        miner.set_idle_gate(Some(Arc::clone(&gate)));
+        miner.ensure_seed(seed).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (cancel_t, hashes_t) = (Arc::clone(&cancel), Arc::clone(&hashes));
+        let worker = thread::spawn(move || {
+            let res = miner.mine_header(seed, template, 2, cancel_t, hashes_t);
+            let _ = tx.send(Instant::now());
+            res
+        });
+        let mut last_hash_at = Instant::now();
+        let mut seen = 0;
+        let returned_at = loop {
+            if let Ok(at) = rx.try_recv() {
+                break Some(at);
+            }
+            let h = hashes.load(Ordering::Relaxed);
+            if h != seen {
+                seen = h;
+                last_hash_at = Instant::now();
+            }
+            if seen > 0 && last_hash_at.elapsed() > PARKED_POLL * 10 {
+                break None;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        cancel.store(true, Ordering::SeqCst);
+        let found = worker.join().unwrap().unwrap();
+        let returned_at = returned_at.expect("mine_header kept waiting on the parked worker");
+        assert!(found.is_some());
+        assert!(
+            returned_at.saturating_duration_since(last_hash_at) <= PARKED_POLL * 2,
+            "returned {:?} after the last hash",
+            returned_at.saturating_duration_since(last_hash_at)
+        );
+    }
+
+    #[test]
+    fn single_worker_idle_mining_keeps_caller_thread_priority() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = genesis_randomx_seed(&params);
+        let template = BlockHeader {
+            version: 1,
+            prev_hash: [0xaa; 32],
+            merkle_root: [0xbb; 32],
+            timestamp: params.genesis_timestamp + 10,
+            target_bits: params.initial_target_bits,
+            nonce: 0,
+        };
+        let before = caller_nice();
+        let gate = IdleGate::manual(1000);
+        let mut miner = RandomXMiner::new(RandomXMode::Light);
+        miner.set_idle_gate(Some(Arc::clone(&gate)));
+        let found = miner
+            .mine_header(
+                seed,
+                template,
+                1,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .unwrap();
+        assert!(found.is_some());
+        assert_eq!(caller_nice(), before);
+        let lowered = gate.lowered_threads();
+        assert_eq!(lowered.len(), 1);
+        assert_ne!(lowered[0], thread::current().id());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn caller_nice() -> i32 {
+        unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::getpriority(libc::PRIO_PROCESS, tid)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn caller_nice() -> i32 {
+        0
+    }
+
+    #[test]
     fn multithreaded_light_miner_finds_valid_nonce_and_cancels() {
         let params = NetworkParams::for_network(Network::Devnet);
         let seed = genesis_randomx_seed(&params);
@@ -1410,6 +1617,45 @@ mod tests {
             final_target.saturating_mul_u64(2) >= initial_target,
             "target drifted more than 2x harder under timestamp alternation: final={final_bits:#010x}"
         );
+    }
+
+    #[test]
+    fn light_mode_seed_is_initialised_once_per_epoch() {
+        struct Counting(std::cell::Cell<u32>);
+        impl RxAllocBackend for Counting {
+            type Cache = ();
+            type Dataset = ();
+            fn alloc_cache(&self, _: RandomXFlag, _: &Hash32) -> Result<(), PowError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+            fn alloc_dataset(&self, _: RandomXFlag, _: &()) -> Result<(), PowError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let backend = Counting(std::cell::Cell::new(0));
+        let base = RandomXFlag::default();
+        for mode in [RandomXMode::Light, RandomXMode::FullMemory] {
+            let mut state = MinerAllocState::<Counting>::default();
+            let mut inits = 0;
+            for epoch in [[1u8; 32], [2u8; 32]] {
+                for _ in 0..100 {
+                    if state.needs_init(mode, epoch) {
+                        inits += 1;
+                    }
+                    state.ensure_seed(mode, base, &backend, epoch).unwrap();
+                }
+            }
+            assert_eq!(inits, 2, "{mode:?}");
+        }
+        let mut state = MinerAllocState::<Counting>::default();
+        state
+            .ensure_seed(RandomXMode::FullMemory, base, &backend, [1; 32])
+            .unwrap();
+        state.drop_dataset();
+        assert!(!state.needs_init(RandomXMode::Light, [1; 32]));
+        assert!(state.needs_init(RandomXMode::FullMemory, [1; 32]));
     }
 
     #[test]

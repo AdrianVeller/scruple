@@ -210,6 +210,7 @@ pub struct PoolMineConfig {
     pub full_mem: bool,
     pub reconnect_delay: Duration,
     pub expected_network: Option<Network>,
+    pub idle: Option<crate::idle::IdleConfig>,
 }
 
 impl PoolMineConfig {
@@ -228,7 +229,13 @@ impl PoolMineConfig {
             full_mem,
             reconnect_delay: Duration::from_secs(2),
             expected_network: None,
+            idle: None,
         }
+    }
+
+    pub fn with_idle(mut self, idle: Option<crate::idle::IdleConfig>) -> Self {
+        self.idle = idle;
+        self
     }
 
     pub fn with_network(mut self, network: Network) -> Self {
@@ -455,6 +462,65 @@ pub fn sanitize_pool_display_str(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Sanitize an untrusted remote pool string before writing it to the terminal log, so
+/// ESC/CSI/OSC sequences, newlines, and bidi overrides cannot spoof or corrupt output.
+fn pool_log_str(raw: &str) -> String {
+    sanitize_pool_display_str(raw, 160)
+}
+
+fn format_pool_server_error_log(code: &str, message: &str) -> String {
+    format!(
+        "[pool-miner] server error ({}): {}",
+        pool_log_str(code),
+        pool_log_str(message)
+    )
+}
+
+/// Maximum accepted length of a pool-assigned `job_id`.
+const MAX_POOL_JOB_ID_LEN: usize = 128;
+/// Maximum number of job IDs remembered as "active" between `clean_jobs` resets.
+const MAX_ACTIVE_JOB_IDS: usize = 256;
+
+/// FIFO-bounded set of active job IDs: a pool that never sends `clean_jobs` cannot grow
+/// client memory without bound; the oldest IDs are evicted first.
+#[derive(Debug, Default)]
+struct BoundedJobIds {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl BoundedJobIds {
+    fn insert(&mut self, id: String) {
+        if self.set.contains(&id) {
+            return;
+        }
+        while self.order.len() >= MAX_ACTIVE_JOB_IDS {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.set.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.set.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 /// Guard against `NaN`/`±inf` or negative/runaway remote pool percentage floats.
 pub fn clamp_pool_pct(v: f64, max: f64) -> f64 {
     if v.is_finite() {
@@ -608,58 +674,166 @@ fn pct_encode_path_segment(s: &str) -> String {
     out
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos < raw.len() {
-        let rel_crlf = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "truncated chunked HTTP response".to_string())?;
-        let line_end = pos
-            .checked_add(rel_crlf)
-            .ok_or_else(|| "HTTP chunk line overflow".to_string())?;
-        let line = std::str::from_utf8(&raw[pos..line_end])
-            .map_err(|_| "non-UTF8 HTTP chunk size".to_string())?;
-        let hex_len = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16)
-            .map_err(|_| format!("invalid HTTP chunk size {hex_len:?}"))?;
-        let data_start = line_end
-            .checked_add(2)
-            .ok_or_else(|| "HTTP chunk offset overflow".to_string())?;
-        if chunk_len == 0 {
-            let tail = &raw[data_start..];
-            if tail == b"\r\n"
-                || tail.starts_with(b"\r\n")
-                || tail.windows(4).any(|w| w == b"\r\n\r\n")
-            {
-                return Ok(out);
-            }
-            return Err("incomplete HTTP zero-chunk terminator".into());
+/// Maximum length of a single chunk-size line or trailer line (including extensions).
+const MAX_HTTP_CHUNK_LINE_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    /// Accumulating a hex chunk-size line (bytes held in `line`).
+    Size,
+    /// Copying `remaining` payload bytes of the current chunk.
+    Data { remaining: usize },
+    /// Expecting the CRLF after a chunk payload; `seen_cr` once `\r` has arrived.
+    DataCrlf { seen_cr: bool },
+    /// After the zero-length chunk: consuming trailer lines until an empty line.
+    Trailer,
+    /// Body fully decoded.
+    Done,
+}
+
+/// Incremental (streaming) `Transfer-Encoding: chunked` decoder.
+///
+/// Every input byte is examined exactly once, so feeding a response one byte at a time
+/// is `O(N)` overall (the previous implementation re-decoded the whole buffer from zero
+/// after every read, which was quadratic for fragmented responses).
+#[derive(Debug)]
+struct ChunkedDecoder {
+    state: ChunkState,
+    line: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkState::Size,
+            line: Vec::new(),
+            out: Vec::new(),
         }
-        let data_end = data_start
-            .checked_add(chunk_len)
-            .ok_or_else(|| "HTTP chunk size overflow".to_string())?;
-        if data_end > raw.len() {
-            return Err("incomplete HTTP chunk payload".into());
-        }
-        let next_pos = data_end
-            .checked_add(2)
-            .ok_or_else(|| "HTTP chunk end overflow".to_string())?;
-        if next_pos > raw.len() || &raw[data_end..next_pos] != b"\r\n" {
-            return Err("missing CRLF after HTTP chunk".into());
-        }
-        let next_out_len = out
-            .len()
-            .checked_add(chunk_len)
-            .ok_or_else(|| "HTTP chunk output size overflow".to_string())?;
-        if next_out_len > MAX_POOL_HTTP_BYTES {
-            return Err("chunked pool HTTP body exceeded 256 KiB cap".into());
-        }
-        out.extend_from_slice(&raw[data_start..data_end]);
-        pos = next_pos;
     }
-    Err("missing terminating zero-length HTTP chunk".into())
+
+    fn is_done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.out
+    }
+
+    /// Pull one CRLF-terminated line out of `input` starting at `*pos`.
+    /// Returns `Ok(true)` when `self.line` holds a complete line (without CRLF).
+    fn take_line(&mut self, input: &[u8], pos: &mut usize) -> Result<bool, String> {
+        while *pos < input.len() {
+            let b = input[*pos];
+            *pos += 1;
+            if b == b'\n' {
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                    return Ok(true);
+                }
+                return Err("malformed HTTP chunk line (bare LF)".into());
+            }
+            if self.line.len() >= MAX_HTTP_CHUNK_LINE_BYTES {
+                return Err("HTTP chunk line too long".into());
+            }
+            self.line.push(b);
+        }
+        Ok(false)
+    }
+
+    /// Feed newly received bytes. Bytes after the final terminator are ignored.
+    fn feed(&mut self, input: &[u8]) -> Result<(), String> {
+        let mut pos = 0usize;
+        while pos < input.len() {
+            match self.state {
+                ChunkState::Done => return Ok(()),
+                ChunkState::Size => {
+                    if !self.take_line(input, &mut pos)? {
+                        return Ok(());
+                    }
+                    let line = std::str::from_utf8(&self.line)
+                        .map_err(|_| "non-UTF8 HTTP chunk size".to_string())?;
+                    let hex_len = line.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_len, 16)
+                        .map_err(|_| format!("invalid HTTP chunk size {hex_len:?}"))?;
+                    self.line.clear();
+                    if chunk_len == 0 {
+                        self.state = ChunkState::Trailer;
+                        continue;
+                    }
+                    let next_out_len = self
+                        .out
+                        .len()
+                        .checked_add(chunk_len)
+                        .ok_or_else(|| "HTTP chunk size overflow".to_string())?;
+                    if next_out_len > MAX_POOL_HTTP_BYTES {
+                        return Err(
+                            "HTTP chunk size overflow: chunked pool HTTP body exceeded 256 KiB cap"
+                                .into(),
+                        );
+                    }
+                    self.state = ChunkState::Data {
+                        remaining: chunk_len,
+                    };
+                }
+                ChunkState::Data { remaining } => {
+                    let take = remaining.min(input.len() - pos);
+                    self.out.extend_from_slice(&input[pos..pos + take]);
+                    pos += take;
+                    let left = remaining - take;
+                    self.state = if left == 0 {
+                        ChunkState::DataCrlf { seen_cr: false }
+                    } else {
+                        ChunkState::Data { remaining: left }
+                    };
+                }
+                ChunkState::DataCrlf { seen_cr } => {
+                    let b = input[pos];
+                    pos += 1;
+                    match (seen_cr, b) {
+                        (false, b'\r') => self.state = ChunkState::DataCrlf { seen_cr: true },
+                        (true, b'\n') => self.state = ChunkState::Size,
+                        _ => return Err("missing CRLF after HTTP chunk".into()),
+                    }
+                }
+                ChunkState::Trailer => {
+                    if !self.take_line(input, &mut pos)? {
+                        return Ok(());
+                    }
+                    if self.line.is_empty() {
+                        self.state = ChunkState::Done;
+                        return Ok(());
+                    }
+                    self.line.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Human-readable reason the stream ended before completion.
+    fn incomplete_reason(&self) -> &'static str {
+        match self.state {
+            ChunkState::Size if self.line.is_empty() => {
+                "missing terminating zero-length HTTP chunk"
+            }
+            ChunkState::Size => "truncated chunked HTTP response",
+            ChunkState::Data { .. } => "incomplete HTTP chunk payload",
+            ChunkState::DataCrlf { .. } => "missing CRLF after HTTP chunk",
+            ChunkState::Trailer => "incomplete HTTP zero-chunk terminator",
+            ChunkState::Done => "complete",
+        }
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut dec = ChunkedDecoder::new();
+    dec.feed(raw)?;
+    if dec.is_done() {
+        Ok(dec.into_body())
+    } else {
+        Err(dec.incomplete_reason().into())
+    }
 }
 
 fn parse_http_headers(hdr_txt: &str) -> Result<(u16, bool, Option<usize>), String> {
@@ -712,6 +886,11 @@ fn read_http_response<R: Read>(
     let mut buf = Vec::with_capacity(8 * 1024);
     let mut tmp = [0u8; 4096];
     let mut parsed_hdr: Option<(usize, u16, bool, Option<usize>)> = None;
+    // Incremental chunked decoder, created once headers announce chunked encoding.
+    // Each body byte is fed exactly once (O(N) for fragmented responses).
+    let mut chunked: Option<ChunkedDecoder> = None;
+    // Total raw bytes received (headers + encoded body) for the 256 KiB cap.
+    let mut received = 0usize;
 
     loop {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -724,32 +903,52 @@ fn read_http_response<R: Read>(
         match reader.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len().saturating_add(n) > MAX_POOL_HTTP_BYTES {
+                if received.saturating_add(n) > MAX_POOL_HTTP_BYTES {
                     return Err("pool HTTP response exceeded 256 KiB cap".into());
                 }
+                received += n;
+
+                if let (Some((_, status, _, _)), Some(dec)) = (parsed_hdr, chunked.as_mut()) {
+                    dec.feed(&tmp[..n])?;
+                    if dec.is_done() {
+                        let body = chunked.take().map(ChunkedDecoder::into_body);
+                        return Ok((status, body.unwrap_or_default()));
+                    }
+                    continue;
+                }
+
+                let prev_len = buf.len();
                 buf.extend_from_slice(&tmp[..n]);
 
                 if parsed_hdr.is_none() {
-                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    // Resume the terminator scan just before the new bytes so a
+                    // `\r\n\r\n` split across reads is still found, without rescanning.
+                    let scan_from = prev_len.saturating_sub(3);
+                    if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_end = scan_from + rel;
                         let hdr_txt = std::str::from_utf8(&buf[..hdr_end])
                             .map_err(|_| "non-UTF8 HTTP headers".to_string())?;
                         let (status, is_chunked, content_len) = parse_http_headers(hdr_txt)?;
                         parsed_hdr = Some((hdr_end + 4, status, is_chunked, content_len));
+                        if is_chunked {
+                            let mut dec = ChunkedDecoder::new();
+                            dec.feed(&buf[hdr_end + 4..])?;
+                            buf.truncate(hdr_end + 4);
+                            if dec.is_done() {
+                                return Ok((status, dec.into_body()));
+                            }
+                            chunked = Some(dec);
+                            continue;
+                        }
                     } else if buf.len() > MAX_POOL_HTTP_HEADER_BYTES {
                         return Err("pool HTTP headers exceeded 16 KiB cap".into());
                     }
                 }
 
-                if let Some((body_off, status, is_chunked, content_len)) = parsed_hdr {
-                    if let Some(cl) = content_len {
-                        let have = buf.len().saturating_sub(body_off);
-                        if have >= cl {
-                            return Ok((status, buf[body_off..body_off + cl].to_vec()));
-                        }
-                    } else if is_chunked && buf[body_off..].ends_with(b"\r\n") {
-                        if let Ok(decoded) = decode_chunked_body(&buf[body_off..]) {
-                            return Ok((status, decoded));
-                        }
+                if let Some((body_off, status, _, Some(cl))) = parsed_hdr {
+                    let have = buf.len().saturating_sub(body_off);
+                    if have >= cl {
+                        return Ok((status, buf[body_off..body_off + cl].to_vec()));
                     }
                 }
             }
@@ -779,6 +978,10 @@ fn read_http_response<R: Read>(
             }
             Err(e) => return Err(format!("pool HTTP read error: {e}")),
         }
+    }
+
+    if let Some(dec) = chunked {
+        return Err(dec.incomplete_reason().into());
     }
 
     let (body_off, status, is_chunked, content_len) = match parsed_hdr {
@@ -1260,22 +1463,22 @@ pub fn validate_pool_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Returns `true` when `url` uses plaintext `ws://` targeting a non-loopback remote host.
+/// Returns `true` when `url` uses plaintext `ws://` or `http://` targeting a non-loopback
+/// remote host. Delegates parsing to [`derive_pool_http_endpoint`] so scheme and host
+/// handling are identical to the code path that actually opens connections.
 pub fn is_unencrypted_remote_pool_url(url: &str) -> bool {
-    let Ok(uri) = url.trim().parse::<Uri>() else {
+    let Ok((use_tls, host, _port, _prefix)) = derive_pool_http_endpoint(url) else {
         return false;
     };
-    let Some(scheme) = uri.scheme_str() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("ws") {
+    if use_tls {
         return false;
     }
-    let Some(host) = uri.host() else {
-        return false;
-    };
     let bare = host.trim_matches(|c| c == '[' || c == ']');
-    !(bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1")
+    let is_loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !is_loopback
 }
 
 fn network_name(net: Network) -> &'static str {
@@ -1333,6 +1536,12 @@ fn parse_job(msg: &PoolServerMsg) -> Result<WorkerJob, String> {
         } => {
             if job_id.trim().is_empty() {
                 return Err("job_id cannot be empty".into());
+            }
+            if job_id.len() > MAX_POOL_JOB_ID_LEN {
+                return Err(format!(
+                    "job_id too long ({} bytes, max {MAX_POOL_JOB_ID_LEN})",
+                    job_id.len()
+                ));
             }
             if *nonce_start > *nonce_end {
                 return Err(format!("invalid nonce range {nonce_start}..={nonce_end}"));
@@ -1601,9 +1810,11 @@ pub fn run_pool_miner_with_telemetry(
         let best_w = Arc::clone(&telemetry.best_difficulty);
         let live_diff_w = Arc::clone(&live_share_diff);
         let share_out = share_tx;
+        let idle_config = config.idle;
         let prio_out = Arc::clone(&priority_blocks);
         thread::spawn(move || {
             let mut rx_miner = RandomXMiner::new(mode);
+            rx_miner.set_idle_gate(idle_config.map(crate::idle::IdleGate::start));
             let mut last_seed: Option<Hash32> = None;
             while !stop_w.load(Ordering::Relaxed) && !done_w.load(Ordering::Relaxed) {
                 let first_job = match job_rx.recv_timeout(Duration::from_millis(200)) {
@@ -1681,7 +1892,9 @@ pub fn run_pool_miner_with_telemetry(
                     {
                         eprintln!(
                             "[pool-miner] warning: worker exhausted assigned nonce slice {}..={} on job {} before a new job arrived",
-                            job.nonce_start, job.nonce_end, job.job_id
+                            job.nonce_start,
+                            job.nonce_end,
+                            pool_log_str(&job.job_id)
                         );
                     }
                     Ok(_) => {}
@@ -1784,7 +1997,7 @@ pub fn run_pool_miner_with_telemetry(
         let mut welcomed = false;
         let mut sent_initial_ping = false;
         let mut last_ping = Instant::now();
-        let mut active_job_ids: HashSet<String> = HashSet::new();
+        let mut active_job_ids = BoundedJobIds::default();
         let mut current_mining_key: Option<(String, Hash32, u64, u64)> = None;
         let mut current_target_bits: u32 = 0;
 
@@ -1808,7 +2021,8 @@ pub fn run_pool_miner_with_telemetry(
                             }) => {
                                 if protocol != PROTOCOL_VERSION {
                                     let err = format!(
-                                        "unsupported pool protocol {protocol:?} (expected {PROTOCOL_VERSION:?})"
+                                        "unsupported pool protocol {:?} (expected {PROTOCOL_VERSION:?})",
+                                        pool_log_str(&protocol)
                                     );
                                     telemetry.update(|s| s.last_error = Some(err.clone()));
                                     fatal_err = Some(err);
@@ -1817,8 +2031,10 @@ pub fn run_pool_miner_with_telemetry(
                                 let remote_net = parse_network_name(&network);
                                 match (expected_net, remote_net) {
                                     (_, None) => {
-                                        let err =
-                                            format!("unknown pool network {network:?} in Welcome");
+                                        let err = format!(
+                                            "unknown pool network {:?} in Welcome",
+                                            pool_log_str(&network)
+                                        );
                                         telemetry.update(|s| s.last_error = Some(err.clone()));
                                         fatal_err = Some(err);
                                         break 'session;
@@ -1839,12 +2055,16 @@ pub fn run_pool_miner_with_telemetry(
                                 backoff = base_backoff;
                                 live_share_diff.store(share_difficulty.max(1), Ordering::Relaxed);
                                 eprintln!(
-                                    "[pool-miner] connected to {pool_name} ({network}, {protocol}) worker_id={worker_id} fee={fee_bps}bps maturity={maturity} min_payout={min_payout_grains} share_diff={share_difficulty}"
+                                    "[pool-miner] connected to {} ({}, {}) worker_id={} fee={fee_bps}bps maturity={maturity} min_payout={min_payout_grains} share_diff={share_difficulty}",
+                                    pool_log_str(&pool_name),
+                                    pool_log_str(&network),
+                                    pool_log_str(&protocol),
+                                    pool_log_str(&worker_id),
                                 );
                                 telemetry.update(|s| {
                                     s.connected = true;
                                     s.pool_name = sanitize_pool_display_str(&pool_name, 36);
-                                    s.network = network;
+                                    s.network = sanitize_pool_display_str(&network, 16);
                                     s.fee_bps = fee_bps;
                                     s.maturity = maturity;
                                     s.min_payout_grains = min_payout_grains;
@@ -1907,6 +2127,7 @@ pub fn run_pool_miner_with_telemetry(
                                         }
                                     }
                                     Err(e) => {
+                                        let e = pool_log_str(&e);
                                         eprintln!(
                                             "[pool-miner] ignoring invalid job from pool: {e}"
                                         );
@@ -1948,7 +2169,7 @@ pub fn run_pool_miner_with_telemetry(
                                 if !accepted {
                                     eprintln!(
                                         "[pool-miner] share rejected: {}",
-                                        reason.as_deref().unwrap_or("unknown")
+                                        pool_log_str(reason.as_deref().unwrap_or("unknown"))
                                     );
                                 }
                                 telemetry.update(|s| {
@@ -2010,7 +2231,7 @@ pub fn run_pool_miner_with_telemetry(
                                 });
                             }
                             Ok(PoolServerMsg::Error { code, message }) => {
-                                eprintln!("[pool-miner] server error ({code}): {message}");
+                                eprintln!("{}", format_pool_server_error_log(&code, &message));
                                 telemetry.update(|s| {
                                     s.last_error = Some(sanitize_pool_display_str(
                                         &format!("{code}: {message}"),
@@ -2019,7 +2240,10 @@ pub fn run_pool_miner_with_telemetry(
                                 });
                             }
                             Err(e) => {
-                                eprintln!("[pool-miner] malformed pool frame: {e}");
+                                eprintln!(
+                                    "[pool-miner] malformed pool frame: {}",
+                                    pool_log_str(&e.to_string())
+                                );
                             }
                         }
                     }
@@ -3052,6 +3276,223 @@ mod tests {
 
         let ok = decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap();
         assert_eq!(ok, b"hello");
+    }
+
+    #[test]
+    fn sec23_incremental_chunked_decoder_is_linear_and_handles_fragmentation() {
+        // Build a large chunked body: 2,000 chunks of 64 bytes (~140 KB encoded).
+        let mut expected = Vec::new();
+        let mut encoded = Vec::new();
+        for i in 0..2000u32 {
+            let chunk: Vec<u8> = (0..64u32).map(|j| b'a' + ((i + j) % 26) as u8).collect();
+            encoded.extend_from_slice(format!("{:x};ext=1\r\n", chunk.len()).as_bytes());
+            encoded.extend_from_slice(&chunk);
+            encoded.extend_from_slice(b"\r\n");
+            expected.extend_from_slice(&chunk);
+        }
+        encoded.extend_from_slice(b"0\r\nX-Trailer: v\r\n\r\n");
+
+        // Feeding 1 byte at a time must give the same result as one-shot decoding.
+        let started = Instant::now();
+        let mut dec = ChunkedDecoder::new();
+        for b in &encoded {
+            assert!(!dec.is_done());
+            dec.feed(std::slice::from_ref(b)).unwrap();
+        }
+        assert!(dec.is_done());
+        assert_eq!(dec.into_body(), expected);
+        // Linear: ~140 KB byte-by-byte must finish fast (quadratic rescans took seconds+).
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(decode_chunked_body(&encoded).unwrap(), expected);
+
+        // Bytes after the terminator are ignored; malformed framing is rejected.
+        let mut dec = ChunkedDecoder::new();
+        dec.feed(b"3\r\nabc\r\n0\r\n\r\nGARBAGE").unwrap();
+        assert!(dec.is_done());
+        assert_eq!(dec.into_body(), b"abc");
+        assert!(decode_chunked_body(b"3\r\nabcX\r\n0\r\n\r\n")
+            .unwrap_err()
+            .contains("missing CRLF"));
+        assert!(decode_chunked_body(b"zz\r\n")
+            .unwrap_err()
+            .contains("invalid"));
+        assert!(decode_chunked_body(b"3\nabc")
+            .unwrap_err()
+            .contains("bare LF"));
+        assert!(
+            decode_chunked_body(&vec![b'1'; MAX_HTTP_CHUNK_LINE_BYTES + 1])
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(decode_chunked_body(b"3\r\nab")
+            .unwrap_err()
+            .contains("incomplete"));
+        assert!(decode_chunked_body(b"0\r\n")
+            .unwrap_err()
+            .contains("zero-chunk"));
+    }
+
+    /// Reader that yields one byte per `read()` call.
+    struct OneByteReader {
+        data: Vec<u8>,
+        pos: usize,
+        reads: usize,
+    }
+
+    impl Read for OneByteReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn sec23_read_http_response_decodes_one_byte_fragments_and_split_header_terminator() {
+        let body: String = (0..3000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.as_bytes().chunks(7) {
+            raw.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            raw.extend_from_slice(piece);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        // Trailing bytes after the response must not be consumed into the result.
+        let total = raw.len();
+        raw.extend_from_slice(b"HTTP/1.1 999 NEXT\r\n\r\n");
+
+        let mut r = OneByteReader {
+            data: raw,
+            pos: 0,
+            reads: 0,
+        };
+        let started = Instant::now();
+        let (status, decoded) =
+            read_http_response(&mut r, Instant::now() + Duration::from_secs(5), None).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(decoded, body.as_bytes());
+        assert_eq!(
+            r.pos, total,
+            "must return exactly at the zero-chunk terminator"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Content-Length path with a header terminator split across single-byte reads.
+        let mut r = OneByteReader {
+            data: b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nabcdef".to_vec(),
+            pos: 0,
+            reads: 0,
+        };
+        let (status, decoded) =
+            read_http_response(&mut r, Instant::now() + Duration::from_secs(5), None).unwrap();
+        assert_eq!((status, decoded.as_slice()), (404, b"abc".as_slice()));
+
+        // EOF mid-chunk reports a truncation error instead of hanging or succeeding.
+        let mut r = OneByteReader {
+            data: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab".to_vec(),
+            pos: 0,
+            reads: 0,
+        };
+        let err =
+            read_http_response(&mut r, Instant::now() + Duration::from_secs(5), None).unwrap_err();
+        assert!(err.contains("incomplete"), "err={err}");
+    }
+
+    #[test]
+    fn sec22_remote_pool_strings_are_sanitized_before_logging() {
+        let evil = "\u{1b}[2J\u{1b}]0;pwned\u{7}evil\r\nFAKE LOG\u{202e}txt.exe\u{2066}x";
+        let s = pool_log_str(evil);
+        assert!(
+            !s.chars().any(|c| c.is_control()),
+            "control chars leaked: {s:?}"
+        );
+        assert!(!s.contains('\u{202e}') && !s.contains('\u{2066}'));
+        assert!(!s.contains('\u{1b}'));
+        assert!(s.contains("evil") && s.contains("FAKE LOG"));
+
+        let line =
+            format_pool_server_error_log("\u{1b}[31mE42", "bad\nnews\u{1b}]8;;http://x\u{7}");
+        assert!(line.starts_with("[pool-miner] server error ("));
+        assert!(!line.chars().any(|c| c.is_control()), "line={line:?}");
+        assert!(!line.contains('\n'));
+
+        // Over-long strings are truncated.
+        assert!(pool_log_str(&"A".repeat(10_000)).chars().count() <= 160);
+    }
+
+    #[test]
+    fn sec24_plaintext_detection_covers_http_and_ws_remote_hosts() {
+        assert!(is_unencrypted_remote_pool_url("http://pool.example.com"));
+        assert!(is_unencrypted_remote_pool_url(
+            "HTTP://pool.example.com:8080/ws"
+        ));
+        assert!(is_unencrypted_remote_pool_url(
+            "ws://pool.example.com/ws/pool"
+        ));
+        assert!(is_unencrypted_remote_pool_url("ws://[2001:db8::1]:8334/ws"));
+        assert!(!is_unencrypted_remote_pool_url("https://pool.example.com"));
+        assert!(!is_unencrypted_remote_pool_url("wss://pool.example.com/ws"));
+        assert!(!is_unencrypted_remote_pool_url("http://localhost:8080"));
+        assert!(!is_unencrypted_remote_pool_url("http://127.0.0.1:8080"));
+        assert!(!is_unencrypted_remote_pool_url("http://127.0.0.2:8080"));
+        assert!(!is_unencrypted_remote_pool_url("ws://[::1]:8334/ws"));
+        // Invalid URLs are not classified (and are rejected elsewhere by validation).
+        assert!(!is_unencrypted_remote_pool_url("ftp://pool.example.com"));
+        assert!(!is_unencrypted_remote_pool_url("not a url"));
+        // Every URL accepted by `validate_pool_url` is classified consistently with
+        // `derive_pool_http_endpoint`'s TLS decision.
+        for url in ["ws://pool.example.com/ws", "wss://pool.example.com/ws"] {
+            let normalized = validate_pool_url(url).unwrap();
+            let (tls, ..) = derive_pool_http_endpoint(&normalized).unwrap();
+            assert_eq!(is_unencrypted_remote_pool_url(&normalized), !tls);
+        }
+    }
+
+    #[test]
+    fn sec28_job_id_length_capped_and_active_job_ids_bounded() {
+        let mk = |job_id: String| PoolServerMsg::Job {
+            job_id,
+            height: 1,
+            header_hex: "00".repeat(80),
+            seed_hash: "00".repeat(32),
+            network_target_bits: Some(0x207f_ffff),
+            share_target_hex: String::new(),
+            share_difficulty: 1,
+            nonce_start: 0,
+            nonce_end: 10,
+            clean_jobs: false,
+        };
+        let long = parse_job(&mk("j".repeat(MAX_POOL_JOB_ID_LEN + 1))).unwrap_err();
+        assert!(long.contains("too long"), "got: {long}");
+        // A 128-byte id passes the length check (it may still fail later validation, but not
+        // with a length error).
+        if let Err(e) = parse_job(&mk("j".repeat(MAX_POOL_JOB_ID_LEN))) {
+            assert!(!e.contains("too long"), "got: {e}");
+        }
+
+        let mut ids = BoundedJobIds::default();
+        for i in 0..1000 {
+            ids.insert(format!("job-{i}"));
+            assert!(ids.len() <= MAX_ACTIVE_JOB_IDS);
+        }
+        assert_eq!(ids.len(), MAX_ACTIVE_JOB_IDS);
+        // FIFO eviction: oldest gone, newest retained.
+        assert!(!ids.contains("job-0"));
+        assert!(!ids.contains("job-743"));
+        assert!(ids.contains("job-744"));
+        assert!(ids.contains("job-999"));
+        // Re-inserting an existing id does not evict anything.
+        ids.insert("job-999".into());
+        assert!(ids.contains("job-744"));
+        ids.clear();
+        assert_eq!(ids.len(), 0);
+        assert!(!ids.contains("job-999"));
     }
 
     #[test]
