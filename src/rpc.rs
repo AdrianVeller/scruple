@@ -46,6 +46,11 @@ pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 /// Maximum concurrent RPC connections permitted from a single non-loopback IP address.
 pub const MAX_CONCURRENT_RPC_CONNS_PER_IP: usize = 16;
+pub const MAX_WAIT_TIP_TIMEOUT_MS: u64 = RPC_REQUEST_DEADLINE.as_millis() as u64;
+/// Maximum concurrent `wait_tip` waiters in total.
+pub const MAX_WAIT_TIP_WAITERS: usize = MAX_CONCURRENT_RPC_CONNS / 2;
+/// Maximum concurrent `wait_tip` waiters from a single non-loopback IP address (loopback is bounded only by `MAX_WAIT_TIP_WAITERS`).
+pub const MAX_WAIT_TIP_WAITERS_PER_IP: usize = MAX_CONCURRENT_RPC_CONNS_PER_IP / 2;
 /// Maximum HTTP response size accepted by the RPC client (`call_rpc` / `call_rpc_with_timeout`).
 pub const MAX_RPC_CLIENT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of address hashes accepted in a single `utxos` / `address_history` RPC call.
@@ -658,7 +663,6 @@ fn start_rpc_inner(
     };
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
     if !local_addr.ip().is_loopback() {
         eprintln!(
             "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep the RPC token/.cookie secret and firewall this port from untrusted networks!"
@@ -680,12 +684,21 @@ fn start_rpc_inner(
     let conn_tracker = RpcConnTracker::new();
     let tracker_for_loop = Arc::clone(&conn_tracker);
     let mine_lock = Arc::new(std::sync::Mutex::new(()));
+    let waiter_tracker = RpcConnTracker::new();
+    let tip_watch = ctx.chain.lock().unwrap().tip_watch();
+    ctx.on_shutdown(move || tip_watch.close());
+
+    let wake_addr = loopback_wake_addr(local_addr);
+    ctx.on_shutdown(move || wake_accept_loop(wake_addr));
 
     thread::spawn(move || {
         while !ctx.is_shutdown() {
             match listener.accept() {
                 Ok((stream, peer)) => {
-                    let _ = stream.set_nonblocking(false);
+                    if ctx.is_shutdown() {
+                        break;
+                    }
+                    let _ = stream.set_nodelay(true);
                     let slot_guard = match tracker_for_loop.try_acquire(
                         peer.ip(),
                         MAX_CONCURRENT_RPC_CONNS,
@@ -695,38 +708,30 @@ fn start_rpc_inner(
                         Err(reject) => {
                             let mut s = stream;
                             let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                            let msg = match reject {
-                                RpcConnReject::GlobalLimit => "too many concurrent RPC connections",
-                                RpcConnReject::PerIpLimit => {
-                                    "too many concurrent RPC connections from this IP"
-                                }
-                            };
-                            let _ = write_http_json(
-                                &mut s,
-                                "503 Service Unavailable",
-                                None,
-                                &RpcResponse {
-                                    ok: false,
-                                    result: None,
-                                    error: Some(msg.into()),
-                                },
-                            );
+                            let _ = write_conn_reject(&mut s, reject);
                             continue;
                         }
                     };
                     let req_ctx = Arc::clone(&ctx);
                     let req_cookie = Arc::clone(&expected_cookie);
                     let req_mine_lock = Arc::clone(&mine_lock);
+                    let req_waiters = Arc::clone(&waiter_tracker);
+                    let peer_ip = peer.ip();
                     if let Err(e) = thread::Builder::new().spawn(move || {
                         let _slot_guard = slot_guard;
-                        let _ = handle_http(req_ctx, stream, &req_cookie, &req_mine_lock);
+                        let _ = handle_http(
+                            req_ctx,
+                            stream,
+                            peer_ip,
+                            &req_cookie,
+                            &req_mine_lock,
+                            &req_waiters,
+                        );
                     }) {
                         eprintln!("[rpc] failed to spawn connection handler thread: {e}");
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
-                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     if ctx.is_shutdown() {
                         break;
@@ -738,6 +743,27 @@ fn start_rpc_inner(
     });
 
     Ok((local_addr, cookie, conn_tracker))
+}
+
+const ACCEPT_WAKE_ATTEMPTS: u32 = 5;
+const ACCEPT_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn loopback_wake_addr(mut bound: SocketAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() {
+        bound.set_ip(match bound {
+            SocketAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        });
+    }
+    bound
+}
+
+fn wake_accept_loop(addr: SocketAddr) {
+    for _ in 0..ACCEPT_WAKE_ATTEMPTS {
+        if TcpStream::connect_timeout(&addr, ACCEPT_WAKE_CONNECT_TIMEOUT).is_ok() {
+            return;
+        }
+    }
 }
 
 enum HttpParseError {
@@ -832,11 +858,37 @@ fn write_http_json(
     stream.flush()
 }
 
+fn write_conn_reject(stream: &mut TcpStream, reject: RpcConnReject) -> std::io::Result<()> {
+    let msg = match reject {
+        RpcConnReject::GlobalLimit => "too many concurrent RPC connections",
+        RpcConnReject::PerIpLimit => "too many concurrent RPC connections from this IP",
+    };
+    write_http_json(
+        stream,
+        "503 Service Unavailable",
+        None,
+        &RpcResponse {
+            ok: false,
+            result: None,
+            error: Some(msg.into()),
+        },
+    )
+}
+
+fn try_acquire_wait_tip_slot(
+    waiters: &Arc<RpcConnTracker>,
+    peer_ip: IpAddr,
+) -> Result<ConnSlotGuard, RpcConnReject> {
+    waiters.try_acquire(peer_ip, MAX_WAIT_TIP_WAITERS, MAX_WAIT_TIP_WAITERS_PER_IP)
+}
+
 fn handle_http(
     ctx: Arc<NodeContext>,
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     expected_cookie: &str,
     mine_lock: &std::sync::Mutex<()>,
+    waiters: &Arc<RpcConnTracker>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(RPC_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT))?;
@@ -874,7 +926,11 @@ fn handle_http(
     }
 
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
-        Ok(req) => dispatch_rpc(&ctx, req, mine_lock),
+        Ok(req) if req.method == "wait_tip" => match try_acquire_wait_tip_slot(waiters, peer_ip) {
+            Ok(_waiter_slot) => dispatch_rpc(&ctx, req, mine_lock, deadline),
+            Err(reject) => return write_conn_reject(&mut stream, reject),
+        },
+        Ok(req) => dispatch_rpc(&ctx, req, mine_lock, deadline),
         Err(e) => RpcResponse {
             ok: false,
             result: None,
@@ -1451,45 +1507,108 @@ fn decode_block_tx_json(
     })
 }
 
+fn chain_info(ctx: &Arc<NodeContext>) -> ChainInfo {
+    let peers = ctx.peer_list();
+    let connected_peers = ctx.connected_peer_count();
+    let ban_count = ctx.ban_count();
+    let c = ctx.chain.lock().unwrap();
+    let bits = c.next_target_bits();
+    let genesis_hash = c.hash_at_height(0).map(hex::encode).unwrap_or_default();
+    ChainInfo {
+        height: c.height(),
+        header_height: c.header_height(),
+        tip_hash: hex::encode(c.tip_hash()),
+        genesis_hash,
+        mempool_len: c.mempool_len(),
+        mempool_bytes: c.mempool_bytes(),
+        utxo_count: c.utxo_count(),
+        pruned_below_height: c.pruned_below_height(),
+        next_target_bits: format!("0x{bits:08x}"),
+        peers,
+        connected_peers,
+        ban_count,
+        network: format!("{:?}", c.params.network).to_lowercase(),
+        coinbase_maturity: c.params.coinbase_maturity,
+        block_reward: BLOCK_REWARD,
+        dust_floor: DUST_FLOOR,
+        txindex: c.txindex_enabled(),
+        clock_skew_warnings: c.clock_skew_warnings(),
+        dsproof_count: c.dsproofs().len(),
+    }
+}
+
+fn clamp_wait_tip_timeout_ms(requested_ms: Option<u64>, request_remaining_ms: u64) -> u64 {
+    requested_ms
+        .unwrap_or(MAX_WAIT_TIP_TIMEOUT_MS)
+        .min(MAX_WAIT_TIP_TIMEOUT_MS.min(request_remaining_ms))
+}
+
+fn wait_tip_timeout_clamped(requested_ms: Option<u64>) -> bool {
+    requested_ms.is_some_and(|ms| ms > MAX_WAIT_TIP_TIMEOUT_MS)
+}
+
+fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instant) -> RpcResponse {
+    let known = match params.get("tip_hash").and_then(|v| v.as_str()) {
+        Some(s) => match parse_hash32_hex(s, "tip_hash") {
+            Ok(h) => h,
+            Err(e) => return err_resp(e),
+        },
+        None => return err_resp("missing 'tip_hash' (64-char hex of the tip you already have)"),
+    };
+    let requested_ms = match params.get("timeout_ms") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => return err_resp("'timeout_ms' must be a non-negative integer"),
+        },
+    };
+    let remaining_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    let applied_ms = clamp_wait_tip_timeout_ms(requested_ms, remaining_ms);
+    let watch = {
+        let c = ctx.chain.lock().unwrap();
+        if !c.has_header(&known) {
+            return err_resp("unknown tip_hash: no such block header on this node");
+        }
+        c.tip_watch()
+    };
+    let started = Instant::now();
+    watch.wait_for_change(&known, Duration::from_millis(applied_ms));
+    if ctx.is_shutdown() {
+        return err_resp("node is shutting down");
+    }
+    let info = chain_info(ctx);
+    let changed = info.tip_hash != hex::encode(known);
+    let mut value = serde_json::to_value(info).unwrap();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("changed".into(), changed.into());
+        obj.insert("timeout_ms_applied".into(), applied_ms.into());
+        obj.insert(
+            "timeout_clamped".into(),
+            wait_tip_timeout_clamped(requested_ms).into(),
+        );
+        obj.insert(
+            "waited_ms".into(),
+            (started.elapsed().as_millis() as u64).into(),
+        );
+    }
+    ok_resp(value)
+}
+
 fn dispatch_rpc(
     ctx: &Arc<NodeContext>,
     req: RpcRequest,
     mine_lock: &std::sync::Mutex<()>,
+    deadline: Instant,
 ) -> RpcResponse {
     if !req.params.is_object() && !req.params.is_null() {
         return err_resp("'params' must be a JSON object");
     }
     match req.method.as_str() {
-        "info" => {
-            let peers = ctx.peer_list();
-            let connected_peers = ctx.connected_peer_count();
-            let ban_count = ctx.ban_count();
-            let c = ctx.chain.lock().unwrap();
-            let bits = c.next_target_bits();
-            let genesis_hash = c.hash_at_height(0).map(hex::encode).unwrap_or_default();
-            let info = ChainInfo {
-                height: c.height(),
-                header_height: c.header_height(),
-                tip_hash: hex::encode(c.tip_hash()),
-                genesis_hash,
-                mempool_len: c.mempool_len(),
-                mempool_bytes: c.mempool_bytes(),
-                utxo_count: c.utxo_count(),
-                pruned_below_height: c.pruned_below_height(),
-                next_target_bits: format!("0x{bits:08x}"),
-                peers,
-                connected_peers,
-                ban_count,
-                network: format!("{:?}", c.params.network).to_lowercase(),
-                coinbase_maturity: c.params.coinbase_maturity,
-                block_reward: BLOCK_REWARD,
-                dust_floor: DUST_FLOOR,
-                txindex: c.txindex_enabled(),
-                clock_skew_warnings: c.clock_skew_warnings(),
-                dsproof_count: c.dsproofs().len(),
-            };
-            ok_resp(serde_json::to_value(info).unwrap())
-        }
+        "info" => ok_resp(serde_json::to_value(chain_info(ctx)).unwrap()),
+
+        "wait_tip" => wait_tip(ctx, &req.params, deadline),
 
         "seen_addresses" => {
             let filter = match parse_addr_hash_filter(&req.params) {
@@ -4073,6 +4192,161 @@ mod tests {
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_loop_stops_promptly_on_shutdown_and_refuses_new_connections() {
+        for _ in 0..5 {
+            let dir = temp_dir("accept_shutdown");
+            let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+            let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+            let (addr, _cookie, _tracker) =
+                start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            let t = Instant::now();
+            ctx.shutdown();
+            loop {
+                if TcpStream::connect(addr).is_err() {
+                    break;
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(2),
+                    "listener still accepting {:?} after shutdown",
+                    t.elapsed()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn shutdown_registered_after_the_fact_still_wakes_the_listener() {
+        let dir = temp_dir("accept_late_hook");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        ctx.shutdown();
+        let (addr, _cookie, _tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "listener survived shutdown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burst_of_200_connections_from_one_ip_is_refused_beyond_the_global_limit() {
+        let dir = temp_dir("accept_burst");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie, tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC_CONNS {
+            held.push(TcpStream::connect(addr).unwrap());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracker.active_count() < MAX_CONCURRENT_RPC_CONNS && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+
+        let mut refused = 0usize;
+        for _ in 0..(200 - MAX_CONCURRENT_RPC_CONNS) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "resp={resp}"
+            );
+            assert!(
+                resp.contains("too many concurrent RPC connections"),
+                "resp={resp}"
+            );
+            refused += 1;
+        }
+        assert_eq!(refused, 200 - MAX_CONCURRENT_RPC_CONNS);
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tracker.active_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(tracker.active_count(), 0);
+
+        let info = call_rpc(
+            &addr.to_string(),
+            "info",
+            serde_json::json!({}),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(info["network"], "devnet");
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_address_maps_unspecified_binds_to_loopback() {
+        let dir = temp_dir("accept_wake_addr");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, _cookie, _tracker) =
+            start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
+        let wake = loopback_wake_addr("0.0.0.0:18332".parse().unwrap());
+        assert_eq!(wake, "127.0.0.1:18332".parse::<SocketAddr>().unwrap());
+        let wake6 = loopback_wake_addr("[::]:18332".parse().unwrap());
+        assert_eq!(wake6, "[::1]:18332".parse::<SocketAddr>().unwrap());
+        assert_eq!(loopback_wake_addr(addr), addr);
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_tip_waiters_are_capped_per_non_loopback_ip_but_not_on_loopback() {
+        let waiters = RpcConnTracker::new();
+        let lan: IpAddr = "192.168.1.60".parse().unwrap();
+        let lan_v6_mapped: IpAddr = "::ffff:192.168.1.60".parse().unwrap();
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let lan_slots: Vec<_> = (0..MAX_WAIT_TIP_WAITERS_PER_IP)
+            .map(|_| try_acquire_wait_tip_slot(&waiters, lan).expect("within per IP cap"))
+            .collect();
+        assert_eq!(MAX_WAIT_TIP_WAITERS_PER_IP, 8);
+        assert_eq!(waiters.ip_count(lan), 8);
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, lan).err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, lan_v6_mapped).err(),
+            Some(RpcConnReject::PerIpLimit)
+        );
+        let other_slot = try_acquire_wait_tip_slot(&waiters, other).expect("other IP");
+
+        let loop_slots: Vec<_> = (0..MAX_WAIT_TIP_WAITERS - MAX_WAIT_TIP_WAITERS_PER_IP - 1)
+            .map(|_| try_acquire_wait_tip_slot(&waiters, loopback).expect("loopback"))
+            .collect();
+        assert_eq!(waiters.active_count(), MAX_WAIT_TIP_WAITERS);
+        assert_eq!(
+            try_acquire_wait_tip_slot(&waiters, loopback).err(),
+            Some(RpcConnReject::GlobalLimit)
+        );
+
+        drop(loop_slots);
+        drop(lan_slots);
+        assert_eq!(waiters.ip_count(lan), 0);
+        assert!(try_acquire_wait_tip_slot(&waiters, lan).is_ok());
+        drop(other_slot);
+        assert_eq!(waiters.active_count(), 0);
     }
 
     #[test]

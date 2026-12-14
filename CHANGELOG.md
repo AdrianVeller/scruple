@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **RPC accept loop wakes on a connection (`src/rpc.rs`, `src/p2p.rs`, `tests/rpc_latency.rs`):**
+  - The listener now blocks in `accept` instead of polling every 25 ms, and shutdown wakes it with one loopback connection. A fresh-connection `info` call drops from about 25 ms to under 0.2 ms at the median on loopback, the idle listener no longer wakes 40 times a second, and accepted streams set `TCP_NODELAY`. Limits, 503 replies and every response are unchanged. No consensus changes.
+
 ### Added
+- **`SharedVerifier` thread safe RandomX verifier (`src/pow.rs`, `tests/shared_verifier.rs`):**
+  - `SharedVerifier::hash_header(&self, seed, header)` and `verify_header` hold one light cache per seed (two seeds, least recently used) behind a lock and give every call its own short lived VM, so N threads verify with one 256 MiB cache instead of N engines. A concurrent first call for a seed builds the cache once. `RandomXEngine` and every hash it returns are unchanged. No consensus changes.
+- **`wait_tip` RPC long poll (`src/rpc.rs`, `src/chain.rs`, `src/p2p.rs`, `SPEC.md`, `tests/wait_tip.rs`):**
+  - `wait_tip` with `tip_hash` and `timeout_ms` answers with the `info` fields plus `changed`, `waited_ms`, `timeout_ms_applied` and `timeout_clamped` as soon as the active tip differs from `tip_hash`, so a pool needs one call instead of polling `info`. The wait is clamped to the 15 s request deadline, limited to 32 waiters (8 per non-loopback IP), authenticated like every call and released on shutdown. `info` and every other response are unchanged. No consensus changes.
 - **Orchard Publishing (`packaging/orchard/`, `.github/workflows/{release.yml,orchard.yml}`):**
   - Tagged builds push the Flatpak to `ghcr.io/scruple-money/money.scruple.wallet` as an unsigned Orchard image, and publishing the GitHub release signs and announces it on [Orchard](https://github.com/Letdown2491/orchard), a permissionless Flatpak store. Release notes come from the metainfo, and prereleases are skipped.
   - Publishing needs a one-time setup by the maintainers: the `ORCHARD_NSEC` publisher key secret, a public container package, and an `orchard.txt` repository proof.

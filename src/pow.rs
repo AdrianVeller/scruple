@@ -474,20 +474,88 @@ impl RandomXEngine {
     /// Compute the 32-byte RandomX PoW hash of a serialized 85-byte block header.
     pub fn hash_header(&mut self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
         let vm = self.ensure_seed(seed)?;
-        let bytes = header.to_bytes();
-        let out = vm
-            .calculate_hash(&bytes)
-            .map_err(|e| PowError::RandomX(e.to_string()))?;
-        let hash: Hash32 = out
-            .try_into()
-            .map_err(|_| PowError::RandomX("unexpected hash length".into()))?;
-        Ok(hash)
+        hash_header_with_vm(vm, header)
     }
 
     /// Verify that a block header satisfies its declared `target_bits` under RandomX.
     pub fn verify_header(&mut self, seed: Hash32, header: &BlockHeader) -> Result<bool, PowError> {
         let hash = self.hash_header(seed, header)?;
         hash_meets_target(&hash, header.target_bits)
+    }
+}
+
+fn hash_header_with_vm(vm: &RandomXVM, header: &BlockHeader) -> Result<Hash32, PowError> {
+    let bytes = header.to_bytes();
+    let out = vm
+        .calculate_hash(&bytes)
+        .map_err(|e| PowError::RandomX(e.to_string()))?;
+    out.try_into()
+        .map_err(|_| PowError::RandomX("unexpected hash length".into()))
+}
+
+/// Thread safe RandomX light mode verifier: `Send + Sync`, shared by reference across threads.
+///
+/// One light cache (about 256 MiB) is kept per seed, at most two seeds, least recently used
+/// evicted. Every `hash_header` call builds its own short lived `RandomXVM` on the shared cache
+/// and drops it when done, so threads never share a VM.
+///
+/// The first call for a new seed builds its cache while holding the internal lock, which blocks
+/// every other caller until it is done. Only pass seeds derived from validated chain state
+/// (`ChainState::randomx_seed_for` of a known header), never a seed taken from untrusted input.
+pub struct SharedVerifier {
+    flags: RandomXFlag,
+    caches: Mutex<Vec<(Hash32, SharedCache)>>,
+    cache_builds: AtomicU64,
+}
+
+impl SharedVerifier {
+    pub fn new() -> Self {
+        Self {
+            flags: RandomXFlag::get_recommended_flags(),
+            caches: Mutex::new(Vec::with_capacity(MAX_CACHED_RANDOMX_VMS)),
+            cache_builds: AtomicU64::new(0),
+        }
+    }
+
+    pub fn cache_builds(&self) -> u64 {
+        self.cache_builds.load(Ordering::Relaxed)
+    }
+
+    fn cache_for(&self, seed: Hash32) -> Result<SharedCache, PowError> {
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = caches.iter().position(|(s, _)| *s == seed) {
+            if pos > 0 {
+                let entry = caches.remove(pos);
+                caches.insert(0, entry);
+            }
+            return Ok(caches[0].1.clone());
+        }
+        let cache = RealRxBackend.alloc_cache(self.flags, &seed)?;
+        self.cache_builds.fetch_add(1, Ordering::Relaxed);
+        if caches.len() >= MAX_CACHED_RANDOMX_VMS {
+            caches.pop();
+        }
+        caches.insert(0, (seed, cache.clone()));
+        Ok(cache)
+    }
+
+    /// RandomX hash of `header` under `seed`, identical to `RandomXEngine::hash_header`.
+    pub fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
+        let cache = self.cache_for(seed)?;
+        let vm = RandomXVM::new(self.flags, Some(cache.0), None)
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        hash_header_with_vm(&vm, header)
+    }
+
+    pub fn verify_header(&self, seed: Hash32, header: &BlockHeader) -> Result<bool, PowError> {
+        let hash = self.hash_header(seed, header)?;
+        hash_meets_target(&hash, header.target_bits)
+    }
+}
+
+impl Default for SharedVerifier {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
