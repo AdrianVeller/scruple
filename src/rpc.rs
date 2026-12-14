@@ -716,10 +716,17 @@ fn start_rpc_inner(
                     let req_cookie = Arc::clone(&expected_cookie);
                     let req_mine_lock = Arc::clone(&mine_lock);
                     let req_waiters = Arc::clone(&waiter_tracker);
+                    let peer_ip = peer.ip();
                     if let Err(e) = thread::Builder::new().spawn(move || {
                         let _slot_guard = slot_guard;
-                        let _ =
-                            handle_http(req_ctx, stream, &req_cookie, &req_mine_lock, &req_waiters);
+                        let _ = handle_http(
+                            req_ctx,
+                            stream,
+                            peer_ip,
+                            &req_cookie,
+                            &req_mine_lock,
+                            &req_waiters,
+                        );
                     }) {
                         eprintln!("[rpc] failed to spawn connection handler thread: {e}");
                     }
@@ -877,6 +884,7 @@ fn try_acquire_wait_tip_slot(
 fn handle_http(
     ctx: Arc<NodeContext>,
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     expected_cookie: &str,
     mine_lock: &std::sync::Mutex<()>,
     waiters: &Arc<RpcConnTracker>,
@@ -917,13 +925,10 @@ fn handle_http(
     }
 
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
-        Ok(req) if req.method == "wait_tip" => {
-            let peer_ip = stream.peer_addr()?.ip();
-            match try_acquire_wait_tip_slot(waiters, peer_ip) {
-                Ok(_waiter_slot) => dispatch_rpc(&ctx, req, mine_lock, deadline),
-                Err(reject) => return write_conn_reject(&mut stream, reject),
-            }
-        }
+        Ok(req) if req.method == "wait_tip" => match try_acquire_wait_tip_slot(waiters, peer_ip) {
+            Ok(_waiter_slot) => dispatch_rpc(&ctx, req, mine_lock, deadline),
+            Err(reject) => return write_conn_reject(&mut stream, reject),
+        },
         Ok(req) => dispatch_rpc(&ctx, req, mine_lock, deadline),
         Err(e) => RpcResponse {
             ok: false,
