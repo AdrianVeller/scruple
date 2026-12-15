@@ -663,10 +663,8 @@ fn start_rpc_inner(
     };
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
-    if !local_addr.ip().is_loopback() {
-        eprintln!(
-            "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep the RPC token/.cookie secret and firewall this port from untrusted networks!"
-        );
+    if let Some(warning) = non_loopback_bind_warning(bind_addr, local_addr) {
+        eprintln!("{warning}");
     }
     if is_static {
         eprintln!(
@@ -747,6 +745,38 @@ fn start_rpc_inner(
 
 const ACCEPT_WAKE_ATTEMPTS: u32 = 5;
 const ACCEPT_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Returns `true` when the requested bind string explicitly names a loopback IP or `localhost`.
+fn requested_bind_is_loopback(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(req) = trimmed.parse::<SocketAddr>() {
+        return req.ip().is_loopback();
+    }
+    trimmed
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+}
+
+/// Build the startup security warning when the OS-bound RPC socket is non-loopback.
+///
+/// We intentionally inspect `local_addr` (the kernel-bound socket from `getsockname`) rather than
+/// trusting `bind_addr`: for example, a classic (non-VNET) FreeBSD jail without a `127.0.0.0/8`
+/// alias silently rewrites `bind(127.0.0.1)` to the jail's primary routable IP, leaving plaintext
+/// HTTP RPC reachable on that interface unless firewalled.
+fn non_loopback_bind_warning(bind_addr: &str, local_addr: SocketAddr) -> Option<String> {
+    if local_addr.ip().is_loopback() {
+        return None;
+    }
+    if requested_bind_is_loopback(bind_addr) {
+        Some(format!(
+            "[rpc] WARNING: requested loopback bind {bind_addr}, but the OS bound the RPC server to non-loopback address {local_addr} (e.g., a non-VNET FreeBSD jail without a 127.0.0.0/8 loopback alias rewrites 127.0.0.1 to the jail's primary IP); keep the RPC token/.cookie secret and firewall this port from untrusted networks, or bind to a dedicated loopback alias / VNET jail!"
+        ))
+    } else {
+        Some(format!(
+            "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep the RPC token/.cookie secret and firewall this port from untrusted networks!"
+        ))
+    }
+}
 
 fn loopback_wake_addr(mut bound: SocketAddr) -> SocketAddr {
     if bound.ip().is_unspecified() {
@@ -4740,5 +4770,49 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn non_loopback_bind_warning_handles_loopback_explicit_and_os_rewritten_binds() {
+        // True loopback binds (including any 127.0.0.0/8 alias and ::1) produce no warning.
+        assert_eq!(
+            non_loopback_bind_warning("127.0.0.1:28332", "127.0.0.1:28332".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            non_loopback_bind_warning("127.0.0.1:28332", "127.0.1.42:28332".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            non_loopback_bind_warning("[::1]:28332", "[::1]:28332".parse().unwrap()),
+            None
+        );
+
+        // Explicit non-loopback bind emits the standard warning.
+        let explicit = non_loopback_bind_warning("0.0.0.0:28332", "0.0.0.0:28332".parse().unwrap())
+            .expect("0.0.0.0 must warn");
+        assert!(explicit.contains("RPC server is bound to non-loopback address 0.0.0.0:28332"));
+        assert!(!explicit.contains("requested loopback bind"));
+
+        // Loopback request rewritten by the OS (e.g., FreeBSD non-VNET jail) still warns and
+        // explains both the requested bind and actual kernel-bound address.
+        let rewritten_v4 =
+            non_loopback_bind_warning("127.0.0.1:28332", "192.168.11.42:28332".parse().unwrap())
+                .expect("rewritten IPv4 loopback bind must still warn");
+        assert!(rewritten_v4.contains("requested loopback bind 127.0.0.1:28332"));
+        assert!(rewritten_v4.contains("non-loopback address 192.168.11.42:28332"));
+        assert!(rewritten_v4.contains("FreeBSD jail"));
+
+        let rewritten_v6 =
+            non_loopback_bind_warning("[::1]:28332", "[2001:db8::42]:28332".parse().unwrap())
+                .expect("rewritten IPv6 loopback bind must still warn");
+        assert!(rewritten_v6.contains("requested loopback bind [::1]:28332"));
+        assert!(rewritten_v6.contains("non-loopback address [2001:db8::42]:28332"));
+
+        let rewritten_localhost =
+            non_loopback_bind_warning("localhost:28332", "192.168.11.42:28332".parse().unwrap())
+                .expect("localhost resolving to non-loopback must still warn");
+        assert!(rewritten_localhost.contains("requested loopback bind localhost:28332"));
+        assert!(rewritten_localhost.contains("non-loopback address 192.168.11.42:28332"));
     }
 }
