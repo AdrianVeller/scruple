@@ -3,7 +3,7 @@
 //! Designed so any `scruple` CLI user, `scruple-gui` wallet, or community pool implementation can
 //! interoperate over TLS `wss://` (recommended) or plain `ws://` without proprietary extensions.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -273,6 +273,22 @@ struct WorkerShareEvent {
     hit: PoolShareHit,
 }
 
+/// Identity of the job currently handed to the worker thread.
+///
+/// `job_id` is included so a `clean_jobs: false` refresh that reuses the same
+/// template/seed/nonce slice under a new ID still re-dispatches the worker.
+/// Otherwise the worker keeps tagging shares with the old ID, which would then
+/// expire after `SUPERSEDED_JOB_GRACE_TTL` even though mining continues.
+fn mining_key(job: &WorkerJob) -> (String, String, Hash32, u64, u64) {
+    (
+        job.job_id.clone(),
+        job.header_hex.clone(),
+        job.seed,
+        job.nonce_start,
+        job.nonce_end,
+    )
+}
+
 static POOL_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 fn now_unix_secs() -> u64 {
@@ -478,46 +494,118 @@ fn format_pool_server_error_log(code: &str, message: &str) -> String {
 
 /// Maximum accepted length of a pool-assigned `job_id`.
 const MAX_POOL_JOB_ID_LEN: usize = 128;
-/// Maximum number of job IDs remembered as "active" between `clean_jobs` resets.
-const MAX_ACTIVE_JOB_IDS: usize = 256;
+/// Maximum number of recent job IDs remembered as "active" between `clean_jobs` resets.
+const MAX_ACTIVE_JOB_IDS: usize = 8;
+/// Grace window after a job is superseded by a newer `clean_jobs: false` refresh job.
+/// Keeps brief in-flight shares produced during worker cancellation valid while dropping
+/// shares from older superseded jobs locally before they hit pool-side `stale template` errors.
+const SUPERSEDED_JOB_GRACE_TTL: Duration = Duration::from_secs(30);
 
-/// FIFO-bounded set of active job IDs: a pool that never sends `clean_jobs` cannot grow
-/// client memory without bound; the oldest IDs are evicted first.
+/// Decide whether the pool session should send a `Ping` frame on this tick.
+///
+/// Sends an early ping once mining has produced a non-zero `reported_hps` (and at least 3 s have
+/// elapsed since connect) so VarDiff pools learn high-thread worker hashrates promptly after
+/// `--full-mem` dataset initialization finishes, rather than wasting the early ping on `0 H/s`.
+/// Regular keepalive pings continue every [`PING_INTERVAL`] regardless of hashrate.
+fn should_send_ping(
+    welcomed: bool,
+    sent_initial_hps_ping: bool,
+    connected_elapsed: Duration,
+    since_last_ping: Duration,
+    reported_hps: u64,
+    initializing_dataset: bool,
+) -> bool {
+    if !welcomed {
+        return false;
+    }
+    if since_last_ping >= PING_INTERVAL {
+        return true;
+    }
+    !sent_initial_hps_ping
+        && !initializing_dataset
+        && reported_hps > 0
+        && connected_elapsed >= Duration::from_secs(3)
+}
+
+/// FIFO- and TTL-bounded set of active job IDs: a pool that sends `clean_jobs: false`
+/// refreshes cannot grow client memory without bound, and shares for jobs superseded
+/// longer than [`SUPERSEDED_JOB_GRACE_TTL`] ago are dropped locally. The latest active
+/// job never expires on its own.
 #[derive(Debug, Default)]
 struct BoundedJobIds {
-    order: VecDeque<String>,
-    set: HashSet<String>,
+    /// Ordered oldest-to-newest `(job_id, superseded_at)`.
+    order: VecDeque<(String, Option<Instant>)>,
+    /// Lookup from `job_id` to `superseded_at` (`None` = current latest job).
+    entries: HashMap<String, Option<Instant>>,
 }
 
 impl BoundedJobIds {
     fn insert(&mut self, id: String) {
-        if self.set.contains(&id) {
+        self.insert_at(id, Instant::now());
+    }
+
+    fn insert_at(&mut self, id: String, now: Instant) {
+        self.prune_expired_at(now);
+        if self.entries.get(&id) == Some(&None) {
             return;
+        }
+        if let Some((prev_id, prev_sup)) = self.order.back_mut() {
+            if prev_sup.is_none() {
+                *prev_sup = Some(now);
+                if let Some(slot) = self.entries.get_mut(prev_id) {
+                    *slot = Some(now);
+                }
+            }
+        }
+        if self.entries.contains_key(&id) {
+            self.order.retain(|(existing, _)| existing != &id);
         }
         while self.order.len() >= MAX_ACTIVE_JOB_IDS {
             match self.order.pop_front() {
-                Some(old) => {
-                    self.set.remove(&old);
+                Some((old, _)) => {
+                    self.entries.remove(&old);
                 }
                 None => break,
             }
         }
-        self.set.insert(id.clone());
-        self.order.push_back(id);
+        self.entries.insert(id.clone(), None);
+        self.order.push_back((id, None));
+    }
+
+    fn prune_expired_at(&mut self, now: Instant) {
+        while let Some((_, Some(superseded_at))) = self.order.front() {
+            if now.saturating_duration_since(*superseded_at) > SUPERSEDED_JOB_GRACE_TTL {
+                if let Some((old, _)) = self.order.pop_front() {
+                    self.entries.remove(&old);
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.set.contains(id)
+        self.contains_at(id, Instant::now())
+    }
+
+    fn contains_at(&self, id: &str, now: Instant) -> bool {
+        match self.entries.get(id) {
+            None => false,
+            Some(None) => true,
+            Some(Some(superseded_at)) => {
+                now.saturating_duration_since(*superseded_at) <= SUPERSEDED_JOB_GRACE_TTL
+            }
+        }
     }
 
     fn clear(&mut self) {
         self.order.clear();
-        self.set.clear();
+        self.entries.clear();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.set.len()
+        self.entries.len()
     }
 }
 
@@ -1995,10 +2083,10 @@ pub fn run_pool_miner_with_telemetry(
         let connected_at = Instant::now();
         let mut last_rx = Instant::now();
         let mut welcomed = false;
-        let mut sent_initial_ping = false;
+        let mut sent_initial_hps_ping = false;
         let mut last_ping = Instant::now();
         let mut active_job_ids = BoundedJobIds::default();
-        let mut current_mining_key: Option<(String, Hash32, u64, u64)> = None;
+        let mut current_mining_key: Option<(String, String, Hash32, u64, u64)> = None;
         let mut current_target_bits: u32 = 0;
 
         'session: while !stop.load(Ordering::Relaxed) {
@@ -2104,17 +2192,18 @@ pub fn run_pool_miner_with_telemetry(
                                             s.last_error = None;
                                         });
                                         if clean {
+                                            if let Some(prev) =
+                                                active_job_cancel.lock().unwrap().take()
+                                            {
+                                                prev.store(true, Ordering::SeqCst);
+                                            }
                                             active_job_ids.clear();
+                                            drain_stale_events(&share_rx, &priority_blocks);
                                             current_mining_key = None;
                                         }
                                         active_job_ids.insert(job.job_id.clone());
 
-                                        let key = (
-                                            job.header_hex.clone(),
-                                            job.seed,
-                                            job.nonce_start,
-                                            job.nonce_end,
-                                        );
+                                        let key = mining_key(&job);
                                         if current_mining_key.as_ref() != Some(&key) {
                                             current_mining_key = Some(key);
                                             let mut guard = active_job_cancel.lock().unwrap();
@@ -2287,6 +2376,13 @@ pub fn run_pool_miner_with_telemetry(
                     continue;
                 }
                 let diff = hash_difficulty_approx(&ev.hit.hash);
+                eprintln!(
+                    "[pool-miner] submitting BLOCK CANDIDATE job={} diff≈{} nonce={} hash={}..",
+                    pool_log_str(&ev.job_id),
+                    diff,
+                    ev.hit.nonce,
+                    hex::encode(&ev.hit.hash[..6])
+                );
                 let submit = PoolClientMsg::Submit {
                     req_id,
                     job_id: ev.job_id,
@@ -2295,12 +2391,6 @@ pub fn run_pool_miner_with_telemetry(
                     reported_hps: telemetry.hashrate.load(Ordering::Relaxed),
                 };
                 req_id = req_id.wrapping_add(1);
-                eprintln!(
-                    "[pool-miner] submitting BLOCK CANDIDATE diff≈{} nonce={} hash={}..",
-                    diff,
-                    ev.hit.nonce,
-                    hex::encode(&ev.hit.hash[..6])
-                );
                 if let Err(e) = ws.send(Message::Text(serde_json::to_string(&submit).unwrap())) {
                     telemetry.update(|s| s.last_error = Some(format!("WS submit failed: {e}")));
                     break 'session;
@@ -2328,6 +2418,13 @@ pub fn run_pool_miner_with_telemetry(
                     }
                 }
                 let diff = hash_difficulty_approx(&ev.hit.hash);
+                eprintln!(
+                    "[pool-miner] submitting share job={} diff≈{} nonce={} hash={}..",
+                    pool_log_str(&ev.job_id),
+                    diff,
+                    ev.hit.nonce,
+                    hex::encode(&ev.hit.hash[..6])
+                );
                 let submit = PoolClientMsg::Submit {
                     req_id,
                     job_id: ev.job_id,
@@ -2337,28 +2434,32 @@ pub fn run_pool_miner_with_telemetry(
                 };
                 req_id = req_id.wrapping_add(1);
                 sent_this_tick += 1;
-                eprintln!(
-                    "[pool-miner] submitting share diff≈{} nonce={} hash={}..",
-                    diff,
-                    ev.hit.nonce,
-                    hex::encode(&ev.hit.hash[..6])
-                );
                 if let Err(e) = ws.send(Message::Text(serde_json::to_string(&submit).unwrap())) {
                     telemetry.update(|s| s.last_error = Some(format!("WS submit failed: {e}")));
                     break 'session;
                 }
             }
 
-            // 4. Send an early Ping after 3s (so pool learns initial hashrate fast), then every 15s.
-            let ping_due = welcomed
-                && ((!sent_initial_ping && connected_at.elapsed() >= Duration::from_secs(3))
-                    || last_ping.elapsed() >= PING_INTERVAL);
+            // 4. Send an early Ping once hashrate is non-zero (after 3s and dataset init),
+            //    then keepalive Pings every 15s so pools learn worker hashrate promptly.
+            let reported_hps = telemetry.hashrate.load(Ordering::Relaxed);
+            let init_ds = telemetry.initializing_dataset.load(Ordering::Relaxed);
+            let ping_due = should_send_ping(
+                welcomed,
+                sent_initial_hps_ping,
+                connected_at.elapsed(),
+                last_ping.elapsed(),
+                reported_hps,
+                init_ds,
+            );
             if ping_due {
-                sent_initial_ping = true;
+                if reported_hps > 0 && !init_ds {
+                    sent_initial_hps_ping = true;
+                }
                 last_ping = Instant::now();
                 let ping = PoolClientMsg::Ping {
                     ts: now_unix_secs(),
-                    reported_hps: telemetry.hashrate.load(Ordering::Relaxed),
+                    reported_hps,
                 };
                 if let Err(e) = ws.send(Message::Text(serde_json::to_string(&ping).unwrap())) {
                     telemetry.update(|s| s.last_error = Some(format!("WS ping failed: {e}")));
@@ -2595,6 +2696,15 @@ mod tests {
         let parsed_omitted = parse_job(&omitted_hex_msg).unwrap();
         assert_eq!(parsed_omitted.share_target, expected_target);
         assert_eq!(parsed_omitted.share_difficulty, 16);
+
+        // A refresh that keeps the same template/seed/nonce slice but issues a new job_id
+        // must change the worker key so the worker switches its share job_id too.
+        let mut refreshed_msg = omitted_hex_msg.clone();
+        if let PoolServerMsg::Job { job_id, .. } = &mut refreshed_msg {
+            *job_id = "j5".into();
+        }
+        let refreshed = parse_job(&refreshed_msg).unwrap();
+        assert_ne!(mining_key(&parsed_omitted), mining_key(&refreshed));
     }
 
     #[test]
@@ -3476,23 +3586,114 @@ mod tests {
             assert!(!e.contains("too long"), "got: {e}");
         }
 
+        let now = Instant::now();
         let mut ids = BoundedJobIds::default();
         for i in 0..1000 {
-            ids.insert(format!("job-{i}"));
+            ids.insert_at(format!("job-{i}"), now);
             assert!(ids.len() <= MAX_ACTIVE_JOB_IDS);
         }
         assert_eq!(ids.len(), MAX_ACTIVE_JOB_IDS);
-        // FIFO eviction: oldest gone, newest retained.
-        assert!(!ids.contains("job-0"));
-        assert!(!ids.contains("job-743"));
-        assert!(ids.contains("job-744"));
-        assert!(ids.contains("job-999"));
-        // Re-inserting an existing id does not evict anything.
-        ids.insert("job-999".into());
-        assert!(ids.contains("job-744"));
+        // FIFO eviction: oldest gone, newest MAX_ACTIVE_JOB_IDS retained.
+        let first_retained = 1000 - MAX_ACTIVE_JOB_IDS;
+        assert!(!ids.contains_at("job-0", now));
+        assert!(!ids.contains_at(&format!("job-{}", first_retained - 1), now));
+        assert!(ids.contains_at(&format!("job-{first_retained}"), now));
+        assert!(ids.contains_at("job-999", now));
+        // Re-inserting the current latest id does not evict anything.
+        ids.insert_at("job-999".into(), now);
+        assert!(ids.contains_at(&format!("job-{first_retained}"), now));
         ids.clear();
         assert_eq!(ids.len(), 0);
-        assert!(!ids.contains("job-999"));
+        assert!(!ids.contains_at("job-999", now));
+    }
+
+    #[test]
+    fn superseded_jobs_expire_after_grace_ttl_while_latest_job_stays_active() {
+        let t0 = Instant::now();
+        let mut ids = BoundedJobIds::default();
+        ids.insert_at("j-1".into(), t0);
+
+        // Current latest job never expires on its own, even after hours without a refresh.
+        let t_late = t0 + Duration::from_secs(3600);
+        assert!(ids.contains_at("j-1", t_late));
+
+        // Refresh job j-2 supersedes j-1 at t1.
+        let t1 = t0 + Duration::from_secs(120);
+        ids.insert_at("j-2".into(), t1);
+        assert!(ids.contains_at("j-1", t1));
+        assert!(ids.contains_at("j-1", t1 + SUPERSEDED_JOB_GRACE_TTL));
+        assert!(ids.contains_at("j-2", t1 + SUPERSEDED_JOB_GRACE_TTL));
+
+        // Once the grace TTL elapses, j-1 is rejected while j-2 remains active.
+        let t_after_grace = t1 + SUPERSEDED_JOB_GRACE_TTL + Duration::from_secs(1);
+        assert!(!ids.contains_at("j-1", t_after_grace));
+        assert!(ids.contains_at("j-2", t_after_grace));
+
+        // Next refresh j-3 prunes expired j-1 and supersedes j-2.
+        let t2 = t0 + Duration::from_secs(240);
+        ids.insert_at("j-3".into(), t2);
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.contains_at("j-1", t2));
+        assert!(ids.contains_at("j-2", t2));
+        assert!(ids.contains_at("j-3", t2));
+    }
+
+    #[test]
+    fn early_ping_waits_for_nonzero_hashrate_after_dataset_init() {
+        // Before Welcome: never ping.
+        assert!(!should_send_ping(
+            false,
+            false,
+            Duration::from_secs(20),
+            Duration::from_secs(20),
+            10_000,
+            false
+        ));
+        // During --full-mem dataset init at t=3s (reported_hps=0): do not waste early ping.
+        assert!(!should_send_ping(
+            true,
+            false,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            0,
+            true
+        ));
+        // Still wait if dataset init finished but sampler hasn't recorded non-zero H/s yet.
+        assert!(!should_send_ping(
+            true,
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            0,
+            false
+        ));
+        // As soon as non-zero hashrate is measured (and >=3s elapsed), send early ping immediately.
+        assert!(should_send_ping(
+            true,
+            false,
+            Duration::from_secs(6),
+            Duration::from_secs(6),
+            18_600,
+            false
+        ));
+        // Once the initial non-zero hashrate ping has been sent, wait for PING_INTERVAL.
+        assert!(!should_send_ping(
+            true,
+            true,
+            Duration::from_secs(8),
+            Duration::from_secs(2),
+            18_600,
+            false
+        ));
+        // Keepalive ping still fires at PING_INTERVAL even while initializing_dataset or 0 H/s.
+        assert!(should_send_ping(
+            true,
+            false,
+            PING_INTERVAL,
+            PING_INTERVAL,
+            0,
+            true
+        ));
     }
 
     #[test]
