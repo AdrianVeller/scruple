@@ -273,6 +273,22 @@ struct WorkerShareEvent {
     hit: PoolShareHit,
 }
 
+/// Identity of the job currently handed to the worker thread.
+///
+/// `job_id` is included so a `clean_jobs: false` refresh that reuses the same
+/// template/seed/nonce slice under a new ID still re-dispatches the worker.
+/// Otherwise the worker keeps tagging shares with the old ID, which would then
+/// expire after `SUPERSEDED_JOB_GRACE_TTL` even though mining continues.
+fn mining_key(job: &WorkerJob) -> (String, String, Hash32, u64, u64) {
+    (
+        job.job_id.clone(),
+        job.header_hex.clone(),
+        job.seed,
+        job.nonce_start,
+        job.nonce_end,
+    )
+}
+
 static POOL_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 fn now_unix_secs() -> u64 {
@@ -2070,7 +2086,7 @@ pub fn run_pool_miner_with_telemetry(
         let mut sent_initial_hps_ping = false;
         let mut last_ping = Instant::now();
         let mut active_job_ids = BoundedJobIds::default();
-        let mut current_mining_key: Option<(String, Hash32, u64, u64)> = None;
+        let mut current_mining_key: Option<(String, String, Hash32, u64, u64)> = None;
         let mut current_target_bits: u32 = 0;
 
         'session: while !stop.load(Ordering::Relaxed) {
@@ -2187,12 +2203,7 @@ pub fn run_pool_miner_with_telemetry(
                                         }
                                         active_job_ids.insert(job.job_id.clone());
 
-                                        let key = (
-                                            job.header_hex.clone(),
-                                            job.seed,
-                                            job.nonce_start,
-                                            job.nonce_end,
-                                        );
+                                        let key = mining_key(&job);
                                         if current_mining_key.as_ref() != Some(&key) {
                                             current_mining_key = Some(key);
                                             let mut guard = active_job_cancel.lock().unwrap();
@@ -2685,6 +2696,15 @@ mod tests {
         let parsed_omitted = parse_job(&omitted_hex_msg).unwrap();
         assert_eq!(parsed_omitted.share_target, expected_target);
         assert_eq!(parsed_omitted.share_difficulty, 16);
+
+        // A refresh that keeps the same template/seed/nonce slice but issues a new job_id
+        // must change the worker key so the worker switches its share job_id too.
+        let mut refreshed_msg = omitted_hex_msg.clone();
+        if let PoolServerMsg::Job { job_id, .. } = &mut refreshed_msg {
+            *job_id = "j5".into();
+        }
+        let refreshed = parse_job(&refreshed_msg).unwrap();
+        assert_ne!(mining_key(&parsed_omitted), mining_key(&refreshed));
     }
 
     #[test]
