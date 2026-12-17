@@ -59,7 +59,7 @@ use byoe::ByoeWizardState;
 use ecash::{EcashUiState, MoneyPocket};
 use miner::{
     load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
-    spawn_single_block_miner, MinerControl, SavedPoolEntry,
+    spawn_single_block_miner, MinerControl, MinerSettings, SavedPoolEntry,
 };
 use multisig::MultisigState;
 use pool_view::PoolSubTab;
@@ -553,6 +553,8 @@ pub(crate) struct ScrupleApp {
     pub(crate) max_threads: usize,
     pub(crate) miner_threads: usize,
     pub(crate) miner_full_mem: bool,
+    pub(crate) miner_idle_only: bool,
+    pub(crate) miner_idle_max_load: u8,
     pub(crate) miner_pool_mode: bool,
     pub(crate) saved_pools: Vec<SavedPoolEntry>,
     pub(crate) selected_pool_idx: usize,
@@ -696,6 +698,8 @@ impl ScrupleApp {
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
+            miner_idle_only: false,
+            miner_idle_max_load: scruple::idle::DEFAULT_IDLE_MAX_LOAD_PERCENT,
             miner_pool_mode: !saved_pools.is_empty(),
             saved_pools,
             selected_pool_idx: 0,
@@ -1151,8 +1155,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         let mode_label = if full_mem {
@@ -1163,6 +1170,12 @@ impl ScrupleApp {
         self.set_ok(format!(
             "RandomX solo miner started ({threads} threads, {mode_label}; payout rotates per found block)."
         ));
+    }
+
+    pub(crate) fn idle_config(&self) -> Option<scruple::idle::IdleConfig> {
+        self.miner_idle_only.then(|| {
+            scruple::idle::IdleConfig::default().with_max_load(Some(self.miner_idle_max_load))
+        })
     }
 
     pub(crate) fn mine_single_block(&mut self, known_used: &HashSet<Hash32>) {
@@ -1190,8 +1203,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         self.set_ok(format!(
@@ -1398,8 +1414,11 @@ impl ScrupleApp {
             worker,
             self.network,
             Arc::clone(&self.miner),
-            threads,
-            full_mem,
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
         self.sync_pool_visualizer_target();
         let mode_label = if full_mem {

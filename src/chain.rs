@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -365,6 +365,62 @@ struct StoredDsProof {
     spent_utxos: Vec<Utxo>,
 }
 
+struct TipWatchState {
+    tip: Hash32,
+    closed: bool,
+}
+
+pub struct TipWatch {
+    state: Mutex<TipWatchState>,
+    changed: Condvar,
+}
+
+impl TipWatch {
+    fn new(tip: Hash32) -> Self {
+        Self {
+            state: Mutex::new(TipWatchState { tip, closed: false }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TipWatchState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, tip: Hash32) {
+        self.lock().tip = tip;
+        self.changed.notify_all();
+    }
+
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    pub fn wait_for_change(&self, known: &Hash32, timeout: Duration) -> Hash32 {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut st = self.lock();
+        while st.tip == *known && !st.closed {
+            st = match deadline {
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if left.is_zero() {
+                        break;
+                    }
+                    self.changed
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.changed.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+        st.tip
+    }
+}
+
 /// Complete single-node chain state backed by pure-Rust `redb` ACID storage:
 /// bounded RAM (no full-chain or full-UTXO copy in RAM), instant restarts (no replay from genesis),
 /// fast undo-log reorgs, optional block pruning, headers-first sync, and DoS-hardened mempool.
@@ -374,6 +430,7 @@ pub struct ChainState {
     prune_keep_blocks: Option<u64>,
     txindex: bool,
     tip_entry: BlockIndexEntry,
+    tip_watch: Arc<TipWatch>,
     best_header_entry: BlockIndexEntry,
     best_header_body_validated: bool,
     invalid_headers: HashSet<Hash32>,
@@ -516,6 +573,7 @@ impl ChainState {
         let tip_stored = store
             .get_header_entry(&meta.tip_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing tip header entry".into()))?;
+        let tip_watch = Arc::new(TipWatch::new(tip_stored.hash));
         let best_hdr_stored = store
             .get_header_entry(&meta.best_header_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
@@ -528,6 +586,7 @@ impl ChainState {
             prune_keep_blocks,
             txindex,
             tip_entry: tip_stored.into(),
+            tip_watch,
             best_header_entry: best_hdr_stored.into(),
             best_header_body_validated,
             invalid_headers,
@@ -602,6 +661,10 @@ impl ChainState {
 
     pub fn tip_hash(&self) -> Hash32 {
         self.tip_entry.hash
+    }
+
+    pub fn tip_watch(&self) -> Arc<TipWatch> {
+        Arc::clone(&self.tip_watch)
     }
 
     pub fn best_header_hash(&self) -> Hash32 {
@@ -3754,6 +3817,7 @@ impl ChainState {
                     self.reorg_requeued_txs.push(tx);
                 }
             }
+            self.tip_watch.publish(self.tip_entry.hash);
         }
 
         Ok((height, became_tip))
@@ -4220,6 +4284,19 @@ mod tests {
     use super::*;
     use crate::params::Network;
     use crate::wallet::Wallet;
+
+    #[test]
+    fn tip_watch_wait_for_change_does_not_overflow_on_a_huge_timeout() {
+        let watch = Arc::new(TipWatch::new([1u8; 32]));
+        let waiter = {
+            let watch = Arc::clone(&watch);
+            thread::spawn(move || watch.wait_for_change(&[1u8; 32], Duration::MAX))
+        };
+        thread::sleep(Duration::from_millis(50));
+        watch.publish([2u8; 32]);
+        assert_eq!(waiter.join().unwrap(), [2u8; 32]);
+        assert_eq!(watch.wait_for_change(&[1u8; 32], Duration::MAX), [2u8; 32]);
+    }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

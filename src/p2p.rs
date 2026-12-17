@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -17,11 +17,11 @@ use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 
-use crate::chain::{ChainError, ChainState, MempoolTxPreflight, RbfBumpPreflight};
+use crate::chain::{ChainError, ChainState, MempoolTxPreflight, PreparedHeader, RbfBumpPreflight};
 use crate::codec::Decoder;
 use crate::crypto::Hash32;
 use crate::params::{Network, MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
-use crate::pow::RandomXEngine;
+use crate::pow::{PowError, RandomXEngine};
 use crate::types::{
     Block, BlockHeader, DoubleSpendProof, Transaction, TxBump, MAX_RBF_SHRINK_PROOFS,
 };
@@ -87,6 +87,11 @@ pub const MAX_INFLIGHT_BLOCKS_PER_PEER: usize = 16;
 const MAX_PENDING_BLOCKS: usize = 256;
 const MAX_PENDING_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const HEADER_POW_CHUNK_SIZE: usize = 64;
+/// Header PoW passes remembered by [`VerifiedPowCache`] (8 full `MSG_HEADERS` batches).
+const VERIFIED_POW_CACHE_CAP: usize = MAX_HEADERS_PER_MSG * 8;
+/// Extra inbound reader threads allowed beyond `max_inbound` while evicted or dropped sessions
+/// finish the frame they were handling. Caps inbound readers at `max_inbound` plus this value.
+const MAX_DRAINING_INBOUND: usize = 16;
 const BROADCAST_BLOCK_MAX_BEHIND: u64 = 16;
 const MAX_STEM_POOL: usize = 1_024;
 const MAX_IP_SCORES: usize = 16_384;
@@ -1232,6 +1237,103 @@ fn pick_random_peer(sessions: &HashMap<u64, PeerSession>, exclude: Option<u64>) 
     Some(pool[idx])
 }
 
+/// Bounded least-recently-used set of headers whose RandomX PoW passed.
+///
+/// Keyed by `(seed, block_hash)`: the block hash commits to all 85 header bytes (including
+/// `target_bits`), so together with the seed it fully determines the PoW result. Only passes are
+/// stored, so a failing header is always re-verified and rejected again.
+struct VerifiedPowCache {
+    cap: usize,
+    next_use: u64,
+    last_use: HashMap<(Hash32, Hash32), u64>,
+    by_use: BTreeMap<u64, (Hash32, Hash32)>,
+}
+
+impl VerifiedPowCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            next_use: 0,
+            last_use: HashMap::new(),
+            by_use: BTreeMap::new(),
+        }
+    }
+
+    fn contains(&self, seed: Hash32, hash: Hash32) -> bool {
+        self.last_use.contains_key(&(seed, hash))
+    }
+
+    /// Record a pass, or mark an existing entry as most recently used.
+    fn touch(&mut self, seed: Hash32, hash: Hash32) {
+        let key = (seed, hash);
+        let stamp = self.next_use;
+        self.next_use += 1;
+        if let Some(old) = self.last_use.insert(key, stamp) {
+            self.by_use.remove(&old);
+        }
+        self.by_use.insert(stamp, key);
+        while self.last_use.len() > self.cap {
+            let Some((_, oldest)) = self.by_use.pop_first() else {
+                break;
+            };
+            self.last_use.remove(&oldest);
+        }
+    }
+}
+
+/// RandomX engine shared by all P2P validation, plus the PoW passes it has already computed.
+/// Both live behind the single `p2p_pow` lock, so a pass is visible to the next lock holder.
+struct P2pPow {
+    engine: RandomXEngine,
+    verified: VerifiedPowCache,
+    /// Block hash of every header batch entry that actually ran RandomX.
+    #[cfg(test)]
+    computed: Vec<Hash32>,
+}
+
+impl P2pPow {
+    fn new() -> Self {
+        Self {
+            engine: RandomXEngine::new(),
+            verified: VerifiedPowCache::new(VERIFIED_POW_CACHE_CAP),
+            #[cfg(test)]
+            computed: Vec::new(),
+        }
+    }
+
+    fn is_verified(&self, item: &PreparedHeader) -> bool {
+        self.verified.contains(item.seed, item.entry.hash)
+    }
+
+    /// Verify a prepared header's PoW, running RandomX only if it has not already passed.
+    fn verify_prepared(&mut self, item: &PreparedHeader) -> Result<bool, PowError> {
+        if !self.is_verified(item) {
+            #[cfg(test)]
+            self.computed.push(item.entry.hash);
+            if !self.engine.verify_header(item.seed, &item.entry.header)? {
+                return Ok(false);
+            }
+        }
+        self.verified.touch(item.seed, item.entry.hash);
+        Ok(true)
+    }
+}
+
+/// Held by a session's reader thread for its whole life; releases its `session_readers` entry when
+/// the thread exits, panics, or fails to spawn. Must never be dropped while `state` is locked.
+struct ReaderSlot {
+    ctx: Arc<NodeContext>,
+    session_id: u64,
+}
+
+impl Drop for ReaderSlot {
+    fn drop(&mut self) {
+        // Recover from poisoning: panicking here during an unwind would abort the process.
+        let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.session_readers.remove(&self.session_id);
+    }
+}
+
 struct P2pState {
     network: Network,
     effective_listen_addr: String,
@@ -1242,6 +1344,9 @@ struct P2pState {
     no_announce: bool,
     seed_mode: bool,
     sessions: HashMap<u64, PeerSession>,
+    /// Every live session reader thread, by session id. An entry can outlive its `sessions` entry
+    /// while the reader finishes a frame (see [`ReaderSlot`]), so it bounds threads, not peers.
+    session_readers: HashMap<u64, (PeerDirection, IpAddr)>,
     known_addrs: HashMap<String, KnownAddrInfo>,
     seed_addrs: Vec<String>,
     dns_seeds: Vec<String>,
@@ -1423,6 +1528,28 @@ impl P2pState {
             .count()
     }
 
+    /// IPs of `direction` readers whose session was already dropped but whose thread still runs.
+    fn draining_readers(&self, direction: PeerDirection) -> impl Iterator<Item = IpAddr> + '_ {
+        self.session_readers
+            .iter()
+            .filter(move |(id, (dir, _))| *dir == direction && !self.sessions.contains_key(*id))
+            .map(|(_, (_, ip))| *ip)
+    }
+
+    /// Outbound slots in use. A dropped session keeps its slot until its reader thread exits, so
+    /// redialing can never accumulate blocked readers.
+    fn outbound_slots_used(&self) -> usize {
+        self.outbound_count() + self.draining_readers(PeerDirection::Outbound).count()
+    }
+
+    /// Whether one more inbound reader thread fits under `max_inbound + MAX_DRAINING_INBOUND`.
+    /// Inbound needs the allowance because eviction admits the newcomer before the victim's
+    /// reader has exited.
+    fn inbound_reader_available(&self) -> bool {
+        let live = self.inbound_count() + self.draining_readers(PeerDirection::Inbound).count();
+        live < self.max_inbound + MAX_DRAINING_INBOUND
+    }
+
     fn non_seed_outbound_count(&self) -> usize {
         self.sessions
             .values()
@@ -1453,11 +1580,16 @@ impl P2pState {
                 s.direction == PeerDirection::Inbound && ip_ban_key(s.remote_addr.ip()) == bucket
             })
             .count();
-        per_bucket < MAX_INBOUND_PER_IP
+        let draining = self
+            .draining_readers(PeerDirection::Inbound)
+            .filter(|ip| ip_ban_key(*ip) == bucket)
+            .count();
+        per_bucket + draining < MAX_INBOUND_PER_IP
     }
 
     fn can_accept_inbound(&self, ip: IpAddr) -> bool {
-        if self.max_inbound == 0 || !self.inbound_per_ip_ok(ip) {
+        if self.max_inbound == 0 || !self.inbound_per_ip_ok(ip) || !self.inbound_reader_available()
+        {
             return false;
         }
         if self.inbound_count() < self.max_inbound {
@@ -1562,7 +1694,7 @@ impl P2pState {
     /// Explicitly configured peers (`--peer` / RPC `add_peer`) bypass the subnet diversity check
     /// so home-LAN clusters can full-mesh freely while gossiped/DNS peers remain strictly checked.
     fn can_add_outbound(&self, addr: Option<&str>, ip: IpAddr) -> bool {
-        if self.outbound_count() >= MAX_OUTBOUND {
+        if self.outbound_slots_used() >= MAX_OUTBOUND {
             return false;
         }
         if !self.is_explicit_peer(addr, ip) {
@@ -1607,7 +1739,7 @@ impl P2pState {
     /// 2. DNS-seed bootstrap peers (`is_dns_seed`) — ONLY dialed while `non_seed_outbound_count()`
     ///    is below `MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE`, so nodes naturally stop camping on seeds.
     fn select_dial_candidates(&self, now: Instant) -> Vec<String> {
-        let deficit = MAX_OUTBOUND.saturating_sub(self.outbound_count());
+        let deficit = MAX_OUTBOUND.saturating_sub(self.outbound_slots_used());
         if deficit == 0 {
             return Vec::new();
         }
@@ -2074,11 +2206,15 @@ pub struct NodeContext {
     pub chain: Mutex<ChainState>,
     pub listen_addr: String,
     p2p_magic: [u8; 4],
-    p2p_pow: Mutex<RandomXEngine>,
+    p2p_pow: Mutex<P2pPow>,
+    /// Header batches that have finished phase 1 of `add_headers_batch_validated`.
+    #[cfg(test)]
+    header_batches_prepared: AtomicUsize,
     state: Mutex<P2pState>,
     next_session_id: AtomicU64,
     dns_resolving: AtomicBool,
     shutdown: AtomicBool,
+    shutdown_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl NodeContext {
@@ -2143,6 +2279,7 @@ impl NodeContext {
             no_announce,
             seed_mode,
             sessions: HashMap::new(),
+            session_readers: HashMap::new(),
             known_addrs: HashMap::new(),
             seed_addrs: Vec::new(),
             dns_seeds,
@@ -2211,11 +2348,14 @@ impl NodeContext {
             chain: Mutex::new(chain),
             listen_addr,
             p2p_magic,
-            p2p_pow: Mutex::new(RandomXEngine::new()),
+            p2p_pow: Mutex::new(P2pPow::new()),
+            #[cfg(test)]
+            header_batches_prepared: AtomicUsize::new(0),
             state: Mutex::new(state),
             next_session_id: AtomicU64::new(1),
             dns_resolving: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            shutdown_hooks: Mutex::new(Vec::new()),
         })
     }
 
@@ -2405,9 +2545,23 @@ impl NodeContext {
                 eprintln!("[p2p] failed to persist peers.json on shutdown: {e}");
             }
         }
+        let hooks = std::mem::take(&mut *self.shutdown_hooks.lock().unwrap());
+        for hook in hooks {
+            hook();
+        }
         let mut st = self.state.lock().unwrap();
         for (_, sess) in st.sessions.drain() {
             let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub(crate) fn on_shutdown(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = self.shutdown_hooks.lock().unwrap();
+        if self.is_shutdown() {
+            drop(hooks);
+            hook();
+        } else {
+            hooks.push(Box::new(hook));
         }
     }
 
@@ -2421,7 +2575,7 @@ impl NodeContext {
     ) -> Result<(u64, bool, Vec<Hash32>, Vec<Transaction>), ChainError> {
         let mut pow = self.p2p_pow.lock().unwrap();
         let mut chain = self.chain.lock().unwrap();
-        let (height, became_tip) = chain.add_block(block, &mut pow)?;
+        let (height, became_tip) = chain.add_block(block, &mut pow.engine)?;
         let confirmed = chain.take_confirmed_txids();
         let requeued = chain.take_reorg_requeued_txs();
         Ok((height, became_tip, confirmed, requeued))
@@ -2466,7 +2620,7 @@ impl NodeContext {
     pub fn add_header_validated(&self, header: BlockHeader) -> Result<(u64, bool), ChainError> {
         let mut pow = self.p2p_pow.lock().unwrap();
         let mut chain = self.chain.lock().unwrap();
-        chain.add_header(header, &mut pow)
+        chain.add_header(header, &mut pow.engine)
     }
 
     /// Validate and commit a batch of P2P headers without holding `chain` during RandomX PoW
@@ -2486,6 +2640,8 @@ impl NodeContext {
         let known_count = batch.known_count;
         let mut max_tip = batch.max_known;
         let mut first_err = batch.error;
+        #[cfg(test)]
+        self.header_batches_prepared.fetch_add(1, Ordering::SeqCst);
 
         if batch.prepared.is_empty() {
             return (0, known_count, max_tip, first_err);
@@ -2493,6 +2649,9 @@ impl NodeContext {
 
         // Phase 2: RandomX PoW verification in bounded chunks holding ONLY `p2p_pow` (never `chain`)
         // so JSON-RPC (explorer) and P2P reads are never stalled by header PoW verification.
+        //
+        // During initial sync many peers deliver the same batch at once and all pass phase 1 before
+        // any of them commits, so skip headers another thread has verified or committed since.
         let mut verified = Vec::with_capacity(batch.prepared.len());
         let mut pow_failed = false;
         for chunk in batch.prepared.chunks(HEADER_POW_CHUNK_SIZE) {
@@ -2500,8 +2659,25 @@ impl NodeContext {
                 break;
             }
             let mut pow = self.p2p_pow.lock().unwrap();
+            // Brief `chain` read (released before any hashing), only for uncached headers.
+            // Stored headers already passed PoW; phase 3 skips them and re-checks invalidations.
+            let committed: HashSet<Hash32> = if chunk.iter().all(|item| pow.is_verified(item)) {
+                HashSet::new()
+            } else {
+                let chain = self.chain.lock().unwrap();
+                chunk
+                    .iter()
+                    .filter(|item| !pow.is_verified(item))
+                    .map(|item| item.entry.hash)
+                    .filter(|hash| chain.has_header(hash))
+                    .collect()
+            };
             for item in chunk {
-                match pow.verify_header(item.seed, &item.entry.header) {
+                if committed.contains(&item.entry.hash) {
+                    verified.push(item.clone());
+                    continue;
+                }
+                match pow.verify_prepared(item) {
                     Ok(true) => verified.push(item.clone()),
                     Ok(false) => {
                         first_err = Some(ChainError::InvalidPow);
@@ -2616,7 +2792,9 @@ impl NodeContext {
             if st.is_banned(sock.ip()) {
                 return Err(format!("peer IP {} is currently banned", sock.ip()));
             }
-            if st.outbound_count() >= MAX_OUTBOUND && !st.is_already_connected(&addr, Some(sock)) {
+            if st.outbound_slots_used() >= MAX_OUTBOUND
+                && !st.is_already_connected(&addr, Some(sock))
+            {
                 return Err("outbound peer slot limit reached".into());
             }
             st.explicit_peers.insert(addr.clone());
@@ -2664,7 +2842,9 @@ impl NodeContext {
                         return Ok(false);
                     }
                 }
-            } else if st.outbound_count() >= MAX_OUTBOUND || st.is_already_connected(&addr, None) {
+            } else if st.outbound_slots_used() >= MAX_OUTBOUND
+                || st.is_already_connected(&addr, None)
+            {
                 return Ok(false);
             }
             if st.connecting_addrs.contains(&addr)
@@ -3273,7 +3453,8 @@ impl NodeContext {
         }
 
         let ctx = Arc::clone(self);
-        thread::spawn(move || {
+        let dial_addr = addr.clone();
+        let spawned = thread::Builder::new().spawn(move || {
             let outcome = connect_outbound(Arc::clone(&ctx), &addr);
             let mut st = ctx.state.lock().unwrap();
             st.connecting_addrs.remove(&addr);
@@ -3288,6 +3469,15 @@ impl NodeContext {
                 DialOutcome::SkippedPolicy => {}
             }
         });
+        // A panic here would kill the maintenance thread. Free the address so it can be retried.
+        if let Err(e) = spawned {
+            eprintln!("[p2p] failed to start dial thread: {e}");
+            self.state
+                .lock()
+                .unwrap()
+                .connecting_addrs
+                .remove(&dial_addr);
+        }
     }
 
     /// Verify whether an inbound peer's inferred `remote_ip:listen_port` actually accepts inbound
@@ -3329,7 +3519,8 @@ impl NodeContext {
         }
 
         let ctx = Arc::clone(self);
-        thread::spawn(move || {
+        let probe_addr = candidate_str.clone();
+        let spawned = thread::Builder::new().spawn(move || {
             let reachable = probe_peer_reachability(&ctx, candidate);
             let next_probe = {
                 let mut st = ctx.state.lock().unwrap();
@@ -3372,6 +3563,11 @@ impl NodeContext {
                 ctx.spawn_feeler_probe(next_sid, next_cand);
             }
         });
+        // A panic here would kill the calling session reader. Free the probe slot instead.
+        if let Err(e) = spawned {
+            eprintln!("[p2p] failed to start feeler probe thread: {e}");
+            self.state.lock().unwrap().probing_addrs.remove(&probe_addr);
+        }
     }
 }
 
@@ -3870,7 +4066,10 @@ fn register_session(
                 }
             }
             PeerDirection::Inbound => {
-                if st.max_inbound == 0 || !st.inbound_per_ip_ok(remote_addr.ip()) {
+                if st.max_inbound == 0
+                    || !st.inbound_per_ip_ok(remote_addr.ip())
+                    || !st.inbound_reader_available()
+                {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
                     return Err(std::io::Error::other("inbound slot limit reached"));
                 }
@@ -3935,12 +4134,27 @@ fn register_session(
             let _ = sess.send(kind, payload);
         }
         st.sessions.insert(session_id, sess);
+        st.session_readers
+            .insert(session_id, (direction, remote_addr.ip()));
     }
+    let reader_slot = ReaderSlot {
+        ctx: Arc::clone(&ctx),
+        session_id,
+    };
+    // If the OS refuses a thread, drop the session instead of panicking the caller (which may be
+    // the accept loop). Dropping the unused closure also releases `reader_slot`.
+    let abort_session = |e: std::io::Error| {
+        if let Some(sess) = ctx.state.lock().unwrap().sessions.remove(&session_id) {
+            let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        }
+        eprintln!("[p2p] failed to start session thread: {e}");
+        e
+    };
 
     // Writer thread.
     let writer_ctx = Arc::clone(&ctx);
     let writer_magic = ctx.p2p_magic;
-    thread::spawn(move || {
+    let writer = thread::Builder::new().spawn(move || {
         while let Ok((kind, payload)) = rx.recv() {
             let len = payload.len();
             queued_frames.fetch_sub(1, Ordering::AcqRel);
@@ -3954,12 +4168,16 @@ fn register_session(
             }
         }
     });
+    if let Err(e) = writer {
+        return Err(abort_session(e));
+    }
 
     // Reader thread.
     let reader_ctx = Arc::clone(&ctx);
     let reader_magic = ctx.p2p_magic;
     let remote_ip = canonical_ip(remote_addr.ip());
-    thread::spawn(move || {
+    let reader = thread::Builder::new().spawn(move || {
+        let _reader_slot = reader_slot;
         loop {
             if reader_ctx.is_shutdown() {
                 break;
@@ -4047,6 +4265,9 @@ fn register_session(
             }
         }
     });
+    if let Err(e) = reader {
+        return Err(abort_session(e));
+    }
 
     Ok(session_id)
 }
@@ -5283,7 +5504,8 @@ mod tests {
     use std::io::Cursor;
     use std::net::Ipv4Addr;
 
-    use crate::params::{Network, NetworkParams};
+    use crate::params::{Network, NetworkParams, BLOCK_VERSION, LWMA_WINDOW};
+    use crate::pow::next_target_bits;
 
     #[test]
     fn framing_roundtrip_and_strict_limits() {
@@ -9360,5 +9582,393 @@ mod tests {
             max_dl.unwrap().duration_since(min_dl.unwrap()) > Duration::from_secs(1),
             "stem_pool deadlines must be randomized across distinct transactions"
         );
+    }
+
+    fn devnet_ctx(max_inbound: Option<usize>) -> Arc<NodeContext> {
+        NodeContext::new_with_config(
+            ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet)),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+                max_inbound,
+                no_announce: false,
+                seed_mode: false,
+            },
+        )
+    }
+
+    /// Mine a header-only devnet chain. Headers are spaced well past the target block time so LWMA
+    /// keeps difficulty at its floor and long chains stay cheap to mine.
+    fn mined_devnet_headers(n: usize) -> Vec<BlockHeader> {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut prev_hash = chain.genesis_hash();
+        let mut timestamp = params.genesis_timestamp;
+        let mut headers = vec![chain.get_header(&prev_hash).unwrap()];
+        for height in 1..=n as u64 {
+            timestamp += params.target_block_time_secs * 6;
+            let recent = &headers[headers.len().saturating_sub(LWMA_WINDOW + 1)..];
+            let seed = chain.randomx_seed_for(height, prev_hash);
+            let mut header = BlockHeader {
+                version: BLOCK_VERSION,
+                prev_hash,
+                merkle_root: [0x55; 32],
+                timestamp,
+                target_bits: next_target_bits(&params, recent),
+                nonce: 0,
+            };
+            while !pow.verify_header(seed, &header).unwrap() {
+                header.nonce += 1;
+            }
+            chain.add_header(header.clone(), &mut pow).unwrap();
+            prev_hash = header.block_hash();
+            headers.push(header);
+        }
+        headers.split_off(1) // Without genesis.
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Connect a fake peer to `addr` and complete the HELLO exchange.
+    fn connect_fake_peer(ctx: &NodeContext, addr: SocketAddr) -> TcpStream {
+        let genesis = ctx.chain.lock().unwrap().genesis_hash();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (kind, _) = read_frame_with_magic(&mut s, ctx.p2p_magic).unwrap();
+        assert_eq!(kind, MSG_HELLO);
+        let hello = encode_hello(0, genesis, "");
+        write_frame_with_magic(&mut s, ctx.p2p_magic, MSG_HELLO, &hello).unwrap();
+        s
+    }
+
+    #[test]
+    fn verified_pow_cache_is_bounded_lru_and_keyed_by_seed() {
+        let mut cache = VerifiedPowCache::new(2);
+        let (seed, other_seed) = ([1u8; 32], [2u8; 32]);
+        cache.touch(seed, [10; 32]);
+        assert!(cache.contains(seed, [10; 32]));
+        assert!(!cache.contains(other_seed, [10; 32]));
+
+        cache.touch(seed, [11; 32]);
+        cache.touch(seed, [10; 32]); // Refresh, so [11; 32] is now the oldest.
+        cache.touch(seed, [12; 32]);
+        assert!(cache.contains(seed, [10; 32]));
+        assert!(!cache.contains(seed, [11; 32]));
+        assert!(cache.contains(seed, [12; 32]));
+        assert_eq!(cache.last_use.len(), 2);
+        assert_eq!(cache.by_use.len(), 2);
+    }
+
+    #[test]
+    fn verifying_same_headers_twice_hashes_once_and_failures_are_never_cached() {
+        let headers = mined_devnet_headers(3);
+        let ctx = devnet_ctx(None);
+        let batch = ctx.chain.lock().unwrap().prepare_headers_batch(&headers);
+        assert_eq!(batch.prepared.len(), 3);
+        {
+            let mut pow = ctx.p2p_pow.lock().unwrap();
+            for item in batch.prepared.iter().chain(&batch.prepared) {
+                assert!(pow.verify_prepared(item).unwrap());
+            }
+            assert_eq!(pow.computed.len(), 3, "each header must be hashed once");
+
+            // The same header under a different seed is a different PoW check.
+            let mut reseeded = batch.prepared[0].clone();
+            reseeded.seed = [0xAB; 32];
+            assert!(!pow.is_verified(&reseeded));
+            pow.computed.clear();
+        }
+
+        // A header that fails PoW is hashed and rejected every time it is delivered.
+        let mut bad = headers[0].clone();
+        let seed = batch.prepared[0].seed;
+        let mut engine = RandomXEngine::new();
+        while engine.verify_header(seed, &bad).unwrap() {
+            bad.nonce = bad.nonce.wrapping_add(1);
+        }
+        for attempt in 1..=2 {
+            let (inserted, _, _, err) = ctx.add_headers_batch_validated(std::slice::from_ref(&bad));
+            assert_eq!(inserted, 0);
+            assert!(matches!(err, Some(ChainError::InvalidPow)));
+            assert_eq!(ctx.p2p_pow.lock().unwrap().computed.len(), attempt);
+        }
+        assert!(!ctx.chain.lock().unwrap().has_header(&bad.block_hash()));
+    }
+
+    #[test]
+    fn header_committed_after_phase_one_is_not_rehashed() {
+        let headers = mined_devnet_headers(2);
+        let ctx = devnet_ctx(None);
+        let pow = ctx.p2p_pow.lock().unwrap();
+        let worker = {
+            let (ctx, headers) = (Arc::clone(&ctx), headers.clone());
+            thread::spawn(move || ctx.add_headers_batch_validated(&headers))
+        };
+        wait_until("phase 1", || {
+            ctx.header_batches_prepared.load(Ordering::SeqCst) == 1
+        });
+        // Commit the first header through a path that does not fill the cache.
+        ctx.chain
+            .lock()
+            .unwrap()
+            .add_header(headers[0].clone(), &mut RandomXEngine::new())
+            .unwrap();
+        drop(pow);
+
+        let (inserted, _, max_tip, err) = worker.join().unwrap();
+        assert!(err.is_none());
+        assert_eq!(inserted, 1);
+        assert_eq!(max_tip, Some((2, headers[1].block_hash())));
+        assert_eq!(
+            ctx.p2p_pow.lock().unwrap().computed,
+            vec![headers[1].block_hash()]
+        );
+    }
+
+    #[test]
+    fn concurrent_duplicate_batches_hash_and_commit_each_header_once() {
+        const THREADS: usize = 8;
+        // More than one chunk, so threads interleave between chunks.
+        let headers = mined_devnet_headers(HEADER_POW_CHUNK_SIZE + 6);
+        let ctx = devnet_ctx(None);
+        // Hold the PoW lock until every thread has passed phase 1 with nothing committed.
+        let pow = ctx.p2p_pow.lock().unwrap();
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (ctx, headers) = (Arc::clone(&ctx), headers.clone());
+                thread::spawn(move || ctx.add_headers_batch_validated(&headers))
+            })
+            .collect();
+        wait_until("phase 1 in every thread", || {
+            ctx.header_batches_prepared.load(Ordering::SeqCst) == THREADS
+        });
+        drop(pow);
+
+        let tip = (headers.len() as u64, headers.last().unwrap().block_hash());
+        let mut total_inserted = 0;
+        for worker in workers {
+            let (inserted, _, max_tip, err) = worker.join().unwrap();
+            assert!(err.is_none());
+            assert_eq!(max_tip, Some(tip));
+            total_inserted += inserted;
+        }
+        assert_eq!(total_inserted, headers.len());
+        let expected: Vec<Hash32> = headers.iter().map(BlockHeader::block_hash).collect();
+        assert_eq!(ctx.p2p_pow.lock().unwrap().computed, expected);
+    }
+
+    #[test]
+    fn many_sessions_delivering_same_headers_all_complete() {
+        const PEERS: usize = 12;
+        let headers = mined_devnet_headers(8);
+        let ctx = devnet_ctx(None);
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+        let mut peers: Vec<TcpStream> = (0..PEERS).map(|_| connect_fake_peer(&ctx, addr)).collect();
+
+        let pow = ctx.p2p_pow.lock().unwrap();
+        for s in &mut peers {
+            let payload = encode_headers(&headers);
+            write_frame_with_magic(s, ctx.p2p_magic, MSG_HEADERS, &payload).unwrap();
+            write_frame_with_magic(s, ctx.p2p_magic, MSG_PING, &7u64.to_le_bytes()).unwrap();
+        }
+        wait_until("every session to pass phase 1", || {
+            ctx.header_batches_prepared.load(Ordering::SeqCst) == PEERS
+        });
+        drop(pow);
+
+        // Each reader answers the PING only after it has finished the HEADERS before it.
+        for s in &mut peers {
+            while read_frame_with_magic(s, ctx.p2p_magic).unwrap().0 != MSG_PONG {}
+        }
+        assert_eq!(
+            ctx.chain.lock().unwrap().header_height(),
+            headers.len() as u64
+        );
+        assert_eq!(ctx.p2p_pow.lock().unwrap().computed.len(), headers.len());
+        assert_eq!(ctx.connected_peer_count(), PEERS);
+
+        ctx.shutdown();
+        wait_until("reader threads to exit", || {
+            ctx.state.lock().unwrap().session_readers.is_empty()
+        });
+    }
+
+    #[test]
+    fn session_churn_cannot_exceed_inbound_reader_cap() {
+        const MAX_IN: usize = 2;
+        let headers = mined_devnet_headers(1);
+        let ctx = devnet_ctx(Some(MAX_IN));
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+        let cap = MAX_IN + MAX_DRAINING_INBOUND;
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // Block every reader on the PoW lock, then drop its session as a ping timeout would.
+        let pow = ctx.p2p_pow.lock().unwrap();
+        for i in 1..=cap {
+            let mut s = connect_fake_peer(&ctx, addr);
+            let payload = encode_headers(&headers);
+            write_frame_with_magic(&mut s, ctx.p2p_magic, MSG_HEADERS, &payload).unwrap();
+            wait_until("reader to block on PoW", || {
+                ctx.header_batches_prepared.load(Ordering::SeqCst) == i
+            });
+            let mut st = ctx.state.lock().unwrap();
+            for (_, sess) in st.sessions.drain() {
+                let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+            }
+        }
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.inbound_count(), 0);
+            assert_eq!(st.session_readers.len(), cap);
+            assert!(!st.can_accept_inbound(lo));
+        }
+        // A further connection is closed without starting a reader.
+        let mut refused = TcpStream::connect(addr).unwrap();
+        refused
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert!(read_frame_with_magic(&mut refused, ctx.p2p_magic).is_err());
+        assert_eq!(ctx.state.lock().unwrap().session_readers.len(), cap);
+
+        // Once the readers finish, their slots free up and new peers are accepted again.
+        drop(pow);
+        wait_until("blocked readers to exit", || {
+            ctx.state.lock().unwrap().session_readers.is_empty()
+        });
+        let _peer = connect_fake_peer(&ctx, addr);
+        assert_eq!(ctx.connected_peer_count(), 1);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn outbound_slot_is_held_until_reader_thread_exits() {
+        let headers = mined_devnet_headers(1);
+        let ctx = devnet_ctx(None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let genesis = ctx.chain.lock().unwrap().genesis_hash();
+        let dial = || {
+            let stream = TcpStream::connect(addr).unwrap();
+            let (remote, _) = listener.accept().unwrap();
+            let res = register_session(
+                Arc::clone(&ctx),
+                stream,
+                addr,
+                PeerDirection::Outbound,
+                None,
+                Vec::new(),
+            );
+            (res, remote)
+        };
+
+        let pow = ctx.p2p_pow.lock().unwrap();
+        for i in 1..=MAX_OUTBOUND {
+            let (res, mut remote) = dial();
+            let sid = res.unwrap();
+            let hello = encode_hello(0, genesis, "");
+            write_frame_with_magic(&mut remote, ctx.p2p_magic, MSG_HELLO, &hello).unwrap();
+            let payload = encode_headers(&headers);
+            write_frame_with_magic(&mut remote, ctx.p2p_magic, MSG_HEADERS, &payload).unwrap();
+            wait_until("reader to block on PoW", || {
+                ctx.header_batches_prepared.load(Ordering::SeqCst) == i
+            });
+            let sess = ctx.state.lock().unwrap().sessions.remove(&sid).unwrap();
+            let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        }
+        assert_eq!(ctx.state.lock().unwrap().outbound_count(), 0);
+        assert!(!ctx.can_add_outbound_ip(addr.ip()));
+        assert!(dial().0.is_err(), "redial must wait for a reader to exit");
+        assert_eq!(
+            ctx.state.lock().unwrap().session_readers.len(),
+            MAX_OUTBOUND
+        );
+
+        drop(pow);
+        wait_until("blocked readers to exit", || {
+            ctx.state.lock().unwrap().session_readers.is_empty()
+        });
+        assert!(dial().0.is_ok());
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn draining_inbound_readers_count_toward_per_ip_limit() {
+        // (filled bucket, another address in that bucket, address in a different bucket)
+        let cases = [
+            ("203.0.113.44", "203.0.113.44", "203.0.113.45"),
+            ("2001:db8:1:2::1", "2001:db8:1:2::ffff", "2001:db8:1:3::1"),
+        ];
+        for (ip, same_bucket, other_bucket) in cases {
+            let [ip, same_bucket, other_bucket]: [IpAddr; 3] =
+                [ip, same_bucket, other_bucket].map(|a| a.parse().unwrap());
+            let ctx = devnet_ctx(None);
+            let mut st = ctx.state.lock().unwrap();
+
+            // Outbound readers never use up inbound per-IP slots.
+            st.session_readers
+                .insert(100, (PeerDirection::Outbound, ip));
+            // Readers with no `sessions` entry: the session was dropped, the thread still runs.
+            for id in 1..=MAX_INBOUND_PER_IP as u64 {
+                assert!(st.can_accept_inbound(same_bucket), "reader {id} for {ip}");
+                st.session_readers.insert(id, (PeerDirection::Inbound, ip));
+            }
+            assert_eq!(st.inbound_count(), 0);
+            assert!(!st.inbound_per_ip_ok(same_bucket));
+            assert!(!st.can_accept_inbound(same_bucket));
+            assert!(st.can_accept_inbound(other_bucket));
+
+            // One reader exiting frees exactly one slot.
+            st.session_readers.remove(&1);
+            assert!(st.can_accept_inbound(same_bucket));
+        }
+    }
+
+    #[test]
+    fn partly_cached_chunk_hashes_only_new_headers_and_refreshes_cached_ones() {
+        let headers = mined_devnet_headers(3);
+        let ctx = devnet_ctx(None);
+        let prepared = {
+            let chain = ctx.chain.lock().unwrap();
+            chain.prepare_headers_batch(&headers).prepared
+        };
+        let mut pow = ctx.p2p_pow.lock().unwrap();
+        let worker = {
+            let (ctx, headers) = (Arc::clone(&ctx), headers.clone());
+            thread::spawn(move || ctx.add_headers_batch_validated(&headers))
+        };
+        wait_until("phase 1", || {
+            ctx.header_batches_prepared.load(Ordering::SeqCst) == 1
+        });
+        // The first header is now both cached and committed, and the other two are neither.
+        assert!(pow.verify_prepared(&prepared[0]).unwrap());
+        let first_key = (prepared[0].seed, prepared[0].entry.hash);
+        let first_use = pow.verified.last_use[&first_key];
+        ctx.chain
+            .lock()
+            .unwrap()
+            .commit_headers_batch(vec![prepared[0].clone()])
+            .unwrap();
+        pow.computed.clear();
+        drop(pow);
+
+        let (inserted, _, _, err) = worker.join().unwrap();
+        assert!(err.is_none());
+        assert_eq!(inserted, 2);
+        let pow = ctx.p2p_pow.lock().unwrap();
+        assert_eq!(
+            pow.computed,
+            vec![headers[1].block_hash(), headers[2].block_hash()]
+        );
+        assert!(pow.verified.last_use[&first_key] > first_use);
     }
 }

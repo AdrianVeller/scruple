@@ -740,6 +740,11 @@ impl ScrupleApp {
                         _ => {}
                     }
 
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(!is_mining && !is_single, |ui| {
+                        self.render_idle_mining_controls(ui, p);
+                    });
+
                     if init_dataset {
                         ui.add_space(6.0);
                         ui.label(
@@ -1253,6 +1258,11 @@ impl ScrupleApp {
                                 }
                                 _ => {}
                             }
+
+                            ui.add_space(6.0);
+                            ui.add_enabled_ui(!is_mining && !is_single, |ui| {
+                                self.render_idle_mining_controls(ui, p);
+                            });
 
                             if (self.adding_pool || self.saved_pools.is_empty())
                                 && !is_mining
