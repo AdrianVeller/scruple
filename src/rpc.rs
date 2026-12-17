@@ -2631,6 +2631,7 @@ where
     let blocks_found = Arc::new(AtomicU64::new(0));
     let current_height = Arc::new(AtomicU64::new(0));
     let initializing = Arc::new(AtomicBool::new(false));
+    let best_difficulty = Arc::new(AtomicU64::new(0));
     let miner_done = Arc::new(AtomicBool::new(false));
 
     // Background live hashrate reporter (joined before returning).
@@ -2641,6 +2642,7 @@ where
         let bf_s = Arc::clone(&blocks_found);
         let h_s = Arc::clone(&current_height);
         let init_s = Arc::clone(&initializing);
+        let bd_s = Arc::clone(&best_difficulty);
         thread::spawn(move || {
             let mut last_hashes = 0u64;
             let mut last_tick = Instant::now();
@@ -2656,13 +2658,14 @@ where
                     let hps = (delta as f64) / elapsed.as_secs_f64();
                     let height = h_s.load(Ordering::Relaxed);
                     let found = bf_s.load(Ordering::Relaxed);
+                    let best = bd_s.load(Ordering::Relaxed);
                     if init_s.load(Ordering::Relaxed) {
                         eprintln!(
-                            "[miner] initializing RandomX dataset... (height={height}, blocks_found={found})"
+                            "[miner] initializing RandomX dataset... (height={height}, blocks_found={found}, best_diff={best})"
                         );
                     } else {
                         eprintln!(
-                            "[miner] height={height}  hashrate={hps:.1} H/s  total_hashes={now_hashes}  blocks_found={found}"
+                            "[miner] height={height}  hashrate={hps:.1} H/s  total_hashes={now_hashes}  blocks_found={found}  best_diff={best}"
                         );
                     }
                     last_hashes = now_hashes;
@@ -2854,12 +2857,13 @@ where
         // older nodes that return `nonce: 0`.
         block.header.nonce = random_start_nonce();
 
-        let solved = miner.mine_header(
+        let solved = miner.mine_header_tracked(
             seed,
             block.header.clone(),
             threads,
             Arc::clone(&template_cancel),
             Arc::clone(&hash_counter),
+            Some(Arc::clone(&best_difficulty)),
         );
 
         watcher_done.store(true, Ordering::SeqCst);

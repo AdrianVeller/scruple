@@ -784,6 +784,21 @@ impl Wallet {
         self.decode_master_seed()
     }
 
+    /// Return a deterministic 12-hex-character BLAKE3 fingerprint of this wallet's HD master seed
+    /// (used to scope eCash sidecar storage per seed so replacing a wallet file at the same path
+    /// with a different seed never collides HD counters). Returns `Ok(None)` for legacy non-HD
+    /// wallets.
+    pub fn ecash_seed_fingerprint_12hex(&self) -> Result<Option<String>, WalletError> {
+        let Some(seed) = self.decode_master_seed()? else {
+            return Ok(None);
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"scruple-ecash-seed-fp-v1");
+        hasher.update(seed.as_slice());
+        let digest = hasher.finalize();
+        Ok(Some(hex::encode(&digest.as_bytes()[..6])))
+    }
+
     /// Derive a contiguous range of `count` multisig HD public keys (`start_index..start_index+count`)
     /// from this wallet's HD master seed in parallel, immediately zeroizing every secret key.
     pub fn derive_multisig_pubkey_pool_with_progress<F>(
@@ -2026,11 +2041,15 @@ impl Wallet {
         }
     }
 
+    fn is_terminal_invalidated_status(status: &str) -> bool {
+        status == "abandoned" || status == "dropped_reorg" || status.starts_with("replaced:")
+    }
+
     /// Reconcile `pending_spent` and `tx_history` against the active chain UTXO set.
     ///
     /// Guards against positional-`OutPoint` reorg false-confirmations:
-    /// - Entries explicitly marked `replaced:*` or `dropped_reorg` in `tx_statuses` are never
-    ///   flipped to `confirmed = true`.
+    /// - Entries explicitly marked `replaced:*`, `dropped_reorg`, or `abandoned` in `tx_statuses`
+    ///   are never flipped to `confirmed = true`.
     /// - When a pending tx has a stored `pending_tx_raw` with an expected change output owned by
     ///   this wallet, verifies that a live UTXO with matching `txid` exists (or was already spent
     ///   downstream); if the input disappeared due to a reorg without our tx confirming, marks it
@@ -2092,9 +2111,7 @@ impl Wallet {
                 chain_height.is_some_and(|h| entry.spent_outpoints.iter().any(|op| op.height > h));
 
             if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
-                if !entry.confirmed
-                    && (status.starts_with("replaced:") || status == "dropped_reorg")
-                {
+                if !entry.confirmed && Self::is_terminal_invalidated_status(status) {
                     self.pending_tx_raw.remove(&entry.txid_hex);
                     dead_ops.extend(entry.spent_outpoints.iter().copied());
                     continue;
@@ -2247,9 +2264,7 @@ impl Wallet {
                 chain_height.is_some_and(|h| entry.spent_outpoints.iter().any(|op| op.height > h));
 
             if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
-                if !entry.confirmed
-                    && (status.starts_with("replaced:") || status == "dropped_reorg")
-                {
+                if !entry.confirmed && Self::is_terminal_invalidated_status(status) {
                     self.pending_tx_raw.remove(&entry.txid_hex);
                     dead_ops.extend(entry.spent_outpoints.iter().copied());
                     continue;
@@ -2310,11 +2325,171 @@ impl Wallet {
         });
     }
 
-    /// Clear all pending outgoing spend locks (escape hatch if a broadcast tx was dropped
-    /// from the network mempool before confirmation).
+    /// Clear all pending outgoing spend locks and mark any active unconfirmed local
+    /// transactions as `"abandoned"` (escape hatch if a broadcast tx was never relayed
+    /// or was dropped from the network mempool before confirmation).
     pub fn clear_pending_spent(&mut self) {
+        for entry in &self.tx_history {
+            if !entry.confirmed {
+                let already_invalidated = self
+                    .tx_statuses
+                    .get(&entry.txid_hex)
+                    .is_some_and(|s| Self::is_terminal_invalidated_status(s));
+                if !already_invalidated {
+                    self.tx_statuses
+                        .insert(entry.txid_hex.clone(), "abandoned".to_string());
+                }
+            }
+        }
         self.pending_spent.clear();
         self.pending_tx_raw.clear();
+    }
+
+    /// Targeted abandonment of specific unconfirmed local transactions (`txids`).
+    ///
+    /// - Marks each matching unconfirmed `tx_history` or `pending_tx_raw` entry as `"abandoned"`
+    ///   in `tx_statuses` (preserving any existing terminal invalidation status) and removes it
+    ///   from `pending_tx_raw`. Confirmed transactions are never modified.
+    /// - Unlocks inputs spent by the abandoned transactions unless still referenced by another
+    ///   remaining active unconfirmed transaction; clears `pending_spent` completely if no active
+    ///   pending transactions remain.
+    /// - Returns the number of unique unconfirmed transactions abandoned/cleaned.
+    pub fn abandon_unconfirmed_txs(&mut self, txids: &[String]) -> usize {
+        let targets: HashSet<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+
+        let confirmed_txids: HashSet<String> = self
+            .tx_history
+            .iter()
+            .filter(|e| e.confirmed)
+            .map(|e| e.txid_hex.to_ascii_lowercase())
+            .collect();
+
+        let mut abandoned_ids: HashSet<String> = HashSet::new();
+        let mut abandoned_ops: HashSet<OutPoint> = HashSet::new();
+
+        for entry in &self.tx_history {
+            if entry.confirmed {
+                continue;
+            }
+            let norm = entry.txid_hex.to_ascii_lowercase();
+            if !targets.contains(&norm) {
+                continue;
+            }
+            let already_invalidated = self
+                .tx_statuses
+                .get(&entry.txid_hex)
+                .is_some_and(|s| Self::is_terminal_invalidated_status(s));
+            let mut touched = false;
+            if !already_invalidated {
+                self.tx_statuses
+                    .insert(entry.txid_hex.clone(), "abandoned".to_string());
+                touched = true;
+            }
+            if let Some(raw_hex) = self.pending_tx_raw.remove(&entry.txid_hex) {
+                if let Ok(raw_bytes) = hex::decode(&raw_hex) {
+                    if let Ok(tx) = Transaction::from_bytes(&raw_bytes) {
+                        abandoned_ops.extend(tx.inputs.iter().copied());
+                    }
+                }
+                touched = true;
+            }
+            if !entry.spent_outpoints.is_empty() {
+                abandoned_ops.extend(entry.spent_outpoints.iter().copied());
+                if entry
+                    .spent_outpoints
+                    .iter()
+                    .any(|op| self.pending_spent.contains(op))
+                {
+                    touched = true;
+                }
+            }
+            if touched {
+                abandoned_ids.insert(norm);
+            }
+        }
+
+        let matching_raw_keys: Vec<String> = self
+            .pending_tx_raw
+            .keys()
+            .filter(|k| {
+                let norm = k.to_ascii_lowercase();
+                targets.contains(&norm) && !confirmed_txids.contains(&norm)
+            })
+            .cloned()
+            .collect();
+        for key in matching_raw_keys {
+            let norm = key.to_ascii_lowercase();
+            let already_invalidated = self
+                .tx_statuses
+                .get(&key)
+                .is_some_and(|s| Self::is_terminal_invalidated_status(s));
+            if !already_invalidated {
+                self.tx_statuses
+                    .insert(key.clone(), "abandoned".to_string());
+            }
+            if let Some(raw_hex) = self.pending_tx_raw.remove(&key) {
+                if let Ok(raw_bytes) = hex::decode(&raw_hex) {
+                    if let Ok(tx) = Transaction::from_bytes(&raw_bytes) {
+                        abandoned_ops.extend(tx.inputs.iter().copied());
+                    }
+                }
+            }
+            abandoned_ids.insert(norm);
+        }
+
+        if abandoned_ids.is_empty() && abandoned_ops.is_empty() {
+            return 0;
+        }
+
+        // Collect all inputs still actively locked by remaining non-abandoned unconfirmed txs.
+        let mut still_active_ops: HashSet<OutPoint> = HashSet::new();
+        let mut has_other_active_unconfirmed = false;
+
+        for (txid_hex, raw_hex) in &self.pending_tx_raw {
+            if self
+                .tx_statuses
+                .get(txid_hex)
+                .is_some_and(|s| Self::is_terminal_invalidated_status(s))
+            {
+                continue;
+            }
+            has_other_active_unconfirmed = true;
+            if let Ok(raw_bytes) = hex::decode(raw_hex) {
+                if let Ok(tx) = Transaction::from_bytes(&raw_bytes) {
+                    still_active_ops.extend(tx.inputs.iter().copied());
+                }
+            }
+        }
+        for entry in &self.tx_history {
+            if entry.confirmed {
+                continue;
+            }
+            if self
+                .tx_statuses
+                .get(&entry.txid_hex)
+                .is_some_and(|s| Self::is_terminal_invalidated_status(s))
+            {
+                continue;
+            }
+            has_other_active_unconfirmed = true;
+            still_active_ops.extend(entry.spent_outpoints.iter().copied());
+        }
+
+        if self.pending_tx_raw.is_empty() && !has_other_active_unconfirmed {
+            self.pending_spent.clear();
+        } else {
+            self.pending_spent
+                .retain(|op| !abandoned_ops.contains(op) || still_active_ops.contains(op));
+        }
+
+        abandoned_ids.len()
     }
 
     /// Freeze an `OutPoint` so automatic coin selection skips it and explicit coin control
@@ -8587,5 +8762,195 @@ mod tests {
             .unwrap();
         assert!(pct_summary.contains("HIGH FEE"), "{pct_summary}");
         assert!(pct_summary.contains("10.00%"), "{pct_summary}");
+    }
+
+    #[test]
+    fn clear_pending_spent_and_abandon_unconfirmed_txs_prevent_false_reconcile_confirmation() {
+        let (mut wallet, _phrase) = Wallet::create_new();
+        let addr0 = wallet.keys[0].addr_hash().unwrap();
+        let recipient = [0xABu8; 32];
+
+        let op1 = OutPoint {
+            height: 10,
+            tx_index: 1,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 10,
+            tx_index: 1,
+            out_index: 1,
+        };
+        let op3 = OutPoint {
+            height: 10,
+            tx_index: 1,
+            out_index: 2,
+        };
+        let u1 = make_utxo(addr0, GRAINS_PER_SCRUPLE, 1);
+        let u2 = make_utxo(addr0, GRAINS_PER_SCRUPLE, 2);
+        let u3 = make_utxo(addr0, GRAINS_PER_SCRUPLE, 3);
+
+        let mut utxo_map = HashMap::new();
+        utxo_map.insert(op1, u1.clone());
+        utxo_map.insert(op2, u2.clone());
+        utxo_map.insert(op3, u3.clone());
+        let spendable = vec![(op1, u1), (op2, u2), (op3, u3)];
+
+        // Build & record 3 unconfirmed local txs spending op1, op2, op3.
+        let tx1 = wallet
+            .build_and_sign_tx(&spendable, recipient, 25_000_000, 10_000)
+            .expect("build tx1");
+        let tx1_id = hex::encode(tx1.txid());
+        let op_tx1 = tx1.inputs[0];
+        wallet.record_pending_tx(&tx1, recipient, 25_000_000, 10_000);
+
+        let tx2 = wallet
+            .build_and_sign_tx(&spendable, recipient, 25_000_000, 10_000)
+            .expect("build tx2");
+        let tx2_id = hex::encode(tx2.txid());
+        let op_tx2 = tx2.inputs[0];
+        wallet.record_pending_tx(&tx2, recipient, 25_000_000, 10_000);
+
+        let tx3 = wallet
+            .build_and_sign_tx(&spendable, recipient, 20_000_000, 10_000)
+            .expect("build tx3");
+        let tx3_id = hex::encode(tx3.txid());
+        let op_tx3 = tx3.inputs[0];
+        wallet.record_pending_tx(&tx3, recipient, 20_000_000, 10_000);
+
+        // Add an already-confirmed tx and an already-replaced tx to verify neither is clobbered.
+        let confirmed_id = "11".repeat(32);
+        wallet.tx_history.push(TxHistoryEntry {
+            txid_hex: confirmed_id.clone(),
+            direction: TxDirection::Sent,
+            recipient_address: format_address(ADDR_VERSION_SQISIGN_L1, &recipient),
+            amount: 10_000_000,
+            fee: 5_000,
+            timestamp: 1_700_000_000,
+            confirmed: true,
+            spent_outpoints: vec![OutPoint {
+                height: 5,
+                tx_index: 0,
+                out_index: 0,
+            }],
+        });
+        let replaced_id = "22".repeat(32);
+        wallet.tx_history.push(TxHistoryEntry {
+            txid_hex: replaced_id.clone(),
+            direction: TxDirection::Sent,
+            recipient_address: format_address(ADDR_VERSION_SQISIGN_L1, &recipient),
+            amount: 10_000_000,
+            fee: 5_000,
+            timestamp: 1_700_000_001,
+            confirmed: false,
+            spent_outpoints: vec![OutPoint {
+                height: 6,
+                tx_index: 0,
+                out_index: 0,
+            }],
+        });
+        wallet
+            .tx_statuses
+            .insert(replaced_id.clone(), "replaced:abcd".to_string());
+
+        // Nonexistent txid is a no-op and preserves all pending locks.
+        assert_eq!(wallet.abandon_unconfirmed_txs(&["ff".repeat(32)]), 0);
+        assert_eq!(wallet.pending_spent.len(), 3);
+
+        // Targeted abandonment of tx1 + tx2 + confirmed_id abandons ONLY tx1 & tx2.
+        let count =
+            wallet.abandon_unconfirmed_txs(&[tx1_id.clone(), tx2_id.clone(), confirmed_id.clone()]);
+        assert_eq!(count, 2);
+        assert_eq!(
+            wallet.tx_statuses.get(&tx1_id).map(String::as_str),
+            Some("abandoned")
+        );
+        assert_eq!(
+            wallet.tx_statuses.get(&tx2_id).map(String::as_str),
+            Some("abandoned")
+        );
+        assert!(!wallet.tx_statuses.contains_key(&confirmed_id));
+        assert!(!wallet.pending_tx_raw.contains_key(&tx1_id));
+        assert!(!wallet.pending_tx_raw.contains_key(&tx2_id));
+        assert!(wallet.pending_tx_raw.contains_key(&tx3_id));
+        assert!(!wallet.pending_spent.contains(&op_tx1));
+        assert!(!wallet.pending_spent.contains(&op_tx2));
+        assert!(
+            wallet.pending_spent.contains(&op_tx3),
+            "unrelated active pending tx3 input must remain locked"
+        );
+
+        // Simulate respending op_tx1 & op_tx2 elsewhere (they vanish from live UTXOs).
+        // Neither reconcile_with_utxos_at_height nor reconcile_with_owned_outpoints_at_height
+        // may falsely flip abandoned tx1 / tx2 to confirmed = true!
+        utxo_map.remove(&op_tx1);
+        utxo_map.remove(&op_tx2);
+        let live_ops: HashSet<OutPoint> = utxo_map.keys().copied().collect();
+
+        wallet.reconcile_with_utxos_at_height(&utxo_map, Some(20));
+        for id in [&tx1_id, &tx2_id] {
+            let e = wallet
+                .tx_history
+                .iter()
+                .find(|e| &e.txid_hex == id)
+                .unwrap();
+            assert!(
+                !e.confirmed,
+                "reconcile_with_utxos must never confirm abandoned tx {id}"
+            );
+            assert_eq!(
+                wallet.tx_statuses.get(id).map(String::as_str),
+                Some("abandoned")
+            );
+        }
+
+        wallet.reconcile_with_owned_outpoints_at_height(&live_ops, Some(20));
+        for id in [&tx1_id, &tx2_id] {
+            let e = wallet
+                .tx_history
+                .iter()
+                .find(|e| &e.txid_hex == id)
+                .unwrap();
+            assert!(
+                !e.confirmed,
+                "reconcile_with_owned_outpoints must never confirm abandoned tx {id}"
+            );
+            assert_eq!(
+                wallet.tx_statuses.get(id).map(String::as_str),
+                Some("abandoned")
+            );
+        }
+        assert!(wallet.pending_spent.contains(&op_tx3));
+
+        // clear_pending_spent marks remaining active unconfirmed tx3 as "abandoned",
+        // preserves existing "replaced:*" status, and clears pending_spent & pending_tx_raw.
+        wallet.clear_pending_spent();
+        assert!(wallet.pending_spent.is_empty());
+        assert!(wallet.pending_tx_raw.is_empty());
+        assert_eq!(
+            wallet.tx_statuses.get(&tx3_id).map(String::as_str),
+            Some("abandoned")
+        );
+        assert_eq!(
+            wallet.tx_statuses.get(&replaced_id).map(String::as_str),
+            Some("replaced:abcd"),
+            "existing replaced:* status must be preserved"
+        );
+        assert!(!wallet.tx_statuses.contains_key(&confirmed_id));
+
+        // Even after op_tx3 also disappears from UTXOs, tx3 is never falsely confirmed.
+        utxo_map.remove(&op_tx3);
+        let empty_ops: HashSet<OutPoint> = HashSet::new();
+        wallet.reconcile_with_utxos_at_height(&utxo_map, Some(25));
+        wallet.reconcile_with_owned_outpoints_at_height(&empty_ops, Some(25));
+        let e3 = wallet
+            .tx_history
+            .iter()
+            .find(|e| e.txid_hex == tx3_id)
+            .unwrap();
+        assert!(!e3.confirmed, "abandoned tx3 must never flip to confirmed");
+        assert_eq!(
+            wallet.tx_statuses.get(&tx3_id).map(String::as_str),
+            Some("abandoned")
+        );
     }
 }

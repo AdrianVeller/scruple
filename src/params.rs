@@ -1,4 +1,5 @@
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 
 /// Human-readable currency name, ticker, Unicode symbol (U+2108), and base unit.
 pub const NAME: &str = "Scruple";
@@ -96,9 +97,45 @@ pub const TESTNET_DNS_SEEDS: &[&str] = &[
     "seed1.testnet.scruple.money:28333",
     "seed2.testnet.scruple.money:28333",
     "seed3.testnet.scruple.money:28333",
+    "seed-testnet.shaving.kiwi:28333",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+/// Metadata for a built-in / known SIP-0002 eCash mint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownMint {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub is_default: bool,
+}
+
+/// Default Mainnet SIP-0002 eCash federation gateway URL ("The Nostr Mint").
+pub const DEFAULT_MAINNET_MINT_URL: &str = "https://scruple.grownostr.org";
+
+/// Human-readable display name for the default Mainnet SIP-0002 eCash mint.
+pub const DEFAULT_MAINNET_MINT_NAME: &str = "The Nostr Mint";
+
+/// Default Testnet SIP-0002 eCash federation gateway URL.
+pub const DEFAULT_TESTNET_MINT_URL: &str = "https://testmint.scruple.money";
+
+/// Human-readable display name for the default Testnet SIP-0002 eCash mint.
+pub const DEFAULT_TESTNET_MINT_NAME: &str = "Scruple Testnet Mint";
+
+/// Built-in Mainnet SIP-0002 eCash mint directory.
+pub const MAINNET_KNOWN_MINTS: &[KnownMint] = &[KnownMint {
+    name: DEFAULT_MAINNET_MINT_NAME,
+    url: DEFAULT_MAINNET_MINT_URL,
+    is_default: true,
+}];
+
+/// Built-in Testnet SIP-0002 eCash mint directory.
+pub const TESTNET_KNOWN_MINTS: &[KnownMint] = &[KnownMint {
+    name: DEFAULT_TESTNET_MINT_NAME,
+    url: DEFAULT_TESTNET_MINT_URL,
+    is_default: true,
+}];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     /// Production parameters (5-minute blocks, higher initial difficulty).
     Mainnet,
@@ -106,6 +143,46 @@ pub enum Network {
     Testnet,
     /// Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining).
     Devnet,
+}
+
+impl Network {
+    /// Canonical lowercase network identifier (`"mainnet"`, `"testnet"`, or `"devnet"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+            Network::Devnet => "devnet",
+        }
+    }
+
+    /// Built-in known SIP-0002 eCash mints for this network.
+    pub fn known_mints(&self) -> &'static [KnownMint] {
+        match self {
+            Network::Mainnet => MAINNET_KNOWN_MINTS,
+            Network::Testnet => TESTNET_KNOWN_MINTS,
+            Network::Devnet => &[],
+        }
+    }
+
+    /// Default SIP-0002 eCash mint metadata for this network, if one is configured.
+    pub fn default_mint(&self) -> Option<&'static KnownMint> {
+        self.known_mints().iter().find(|m| m.is_default)
+    }
+
+    /// Default SIP-0002 eCash mint URL for this network, if one is configured.
+    pub fn default_mint_url(&self) -> Option<&'static str> {
+        self.default_mint().map(|m| m.url)
+    }
+
+    /// Human-readable display name for this network's default SIP-0002 eCash mint, if configured.
+    pub fn default_mint_name(&self) -> Option<&'static str> {
+        self.default_mint().map(|m| m.name)
+    }
+
+    /// Whether SIP-0002 eCash is enabled on this network.
+    pub fn ecash_supported(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +296,7 @@ mod tests {
                 "seed1.testnet.scruple.money:28333",
                 "seed2.testnet.scruple.money:28333",
                 "seed3.testnet.scruple.money:28333",
+                "seed-testnet.shaving.kiwi:28333",
             ]
         );
         assert!(dev.default_dns_seeds.is_empty());
@@ -254,5 +332,28 @@ mod tests {
             crate::pow::work_from_bits(dev.initial_target_bits).unwrap(),
             crate::pow::U256::from_u64(16)
         );
+
+        // Verify per-network eCash support and default mint metadata.
+        assert!(Network::Mainnet.ecash_supported());
+        assert!(Network::Testnet.ecash_supported());
+        assert!(Network::Devnet.ecash_supported());
+        assert_eq!(
+            Network::Mainnet.default_mint_url(),
+            Some(DEFAULT_MAINNET_MINT_URL)
+        );
+        assert_eq!(
+            Network::Mainnet.default_mint_name(),
+            Some(DEFAULT_MAINNET_MINT_NAME)
+        );
+        assert_eq!(
+            Network::Testnet.default_mint_url(),
+            Some(DEFAULT_TESTNET_MINT_URL)
+        );
+        assert_eq!(
+            Network::Testnet.default_mint_name(),
+            Some(DEFAULT_TESTNET_MINT_NAME)
+        );
+        assert_eq!(Network::Devnet.default_mint_url(), None);
+        assert_eq!(Network::Devnet.default_mint_name(), None);
     }
 }

@@ -29,6 +29,8 @@ allow = [
     "Unlicense",
     "Zlib",
     "Unicode-3.0",
+    # Mozilla root CA certificates bundle (webpki-roots via reqwest rustls-tls-webpki-roots)
+    "CDLA-Permissive-2.0",
     # Bundled egui/eframe default fonts
     "OFL-1.1",
     "Ubuntu-font-1.0",
@@ -45,4 +47,6 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = [
+    "https://github.com/scruple-money/scruple-mint",
+]

@@ -758,7 +758,7 @@ impl ScrupleApp {
                     if let Some((idx, ref addr)) = display_payout {
                         let avail_addr_w = (ui.available_width() - 320.0).max(120.0);
                         let shown_addr = fit_str_middle(addr, avail_addr_w, 7.2, 8);
-                        let addr_url = explorer::address_url(addr);
+                        let addr_url = explorer::address_url(self.network, addr);
                         let addr_tip =
                             explorer::explorer_tooltip("payout address", &addr_url, self.network);
                         let is_copied = self.was_just_copied(addr);
@@ -2367,7 +2367,7 @@ fn render_pool_blocks_card(
                     "orphaned" => p.danger,
                     _ => p.warning,
                 };
-                let b_url = explorer::block_height_url(b.height);
+                let b_url = explorer::block_height_url(network, b.height);
                 let tip = explorer::explorer_tooltip("block", &b_url, network);
                 render_locked_row(
                     ui,
@@ -2483,7 +2483,7 @@ fn render_pool_payouts_card(
             );
             for py in payouts.iter().take(20) {
                 let valid_txid = is_valid_hex_64(&py.txid_hex);
-                let t_url = valid_txid.then(|| explorer::tx_url(&py.txid_hex));
+                let t_url = valid_txid.then(|| explorer::tx_url(network, &py.txid_hex));
                 let tip = t_url
                     .as_deref()
                     .map(|u| explorer::explorer_tooltip("payout transaction", u, network));
