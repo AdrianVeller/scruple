@@ -3952,21 +3952,27 @@ mod tests {
                 spent_outpoints: Vec::new(),
             });
         }
-        // 3a) Unconfirmed tx absent from mempool & chain_history -> orphaned/not broadcast:
-        //     still hides Confirm & Send, shows "Not broadcast (offline)" + "Abandon & Unlock",
-        //     and does NOT show a misleading 404 "View transaction" link.
+        // 3a) Unconfirmed tx absent from mempool & chain_history -> not in local mempool:
+        //     still hides Confirm & Send, shows "Not in local mempool" + "Abandon & Unlock",
+        //     and does NOT show a misleading 404 "View transaction" link or false "Not broadcast (offline)".
         let after_restart_orphaned = render_texts(&mut app);
         assert!(
             !after_restart_orphaned
                 .iter()
                 .any(|t| t.contains("Confirm & Send from Saving")),
-            "post-restart orphaned deposit card must NEVER render Confirm & Send from Saving"
+            "post-restart mempool-absent deposit card must NEVER render Confirm & Send from Saving"
         );
         assert!(
             after_restart_orphaned
                 .iter()
+                .any(|t| t.contains("Not in local mempool")),
+            "post-restart mempool-absent deposit card must show Not in local mempool status"
+        );
+        assert!(
+            !after_restart_orphaned
+                .iter()
                 .any(|t| t.contains("Not broadcast")),
-            "post-restart orphaned deposit card must show Not broadcast status"
+            "post-restart mempool-absent deposit card must NOT falsely claim Not broadcast"
         );
         assert!(
             after_restart_orphaned
@@ -4840,8 +4846,8 @@ mod tests {
         // Portfolio pending balance must NOT falsely claim unbroadcast ghost txs as pending eCash.
         assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 0);
 
-        // 2) Move Money & Activity rows show "Not broadcast (offline)" + "Abandon & Unlock",
-        //    NEVER "Confirming (0/1)" and NEVER a 404 "Explorer" link.
+        // 2) Move Money & Activity rows show "Not in local mempool" + "Abandon & Unlock",
+        //    NEVER false "Not broadcast (offline)", NEVER "Confirming (0/1)", and NEVER a 404 "Explorer" link.
         let ctx = egui::Context::default();
         for (tab, label) in [(Tab::Transfer, "Move Money"), (Tab::Activity, "Activity")] {
             app.tab = tab;
@@ -4855,8 +4861,12 @@ mod tests {
             let texts = collect_painted_texts(&out);
 
             assert!(
-                texts.iter().any(|t| t.contains("Not broadcast (offline)")),
-                "{label} must show Not broadcast (offline); got: {texts:?}"
+                texts.iter().any(|t| t.contains("Not in local mempool")),
+                "{label} must show Not in local mempool; got: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("Not broadcast (offline)")),
+                "{label} must NOT falsely show Not broadcast (offline); got: {texts:?}"
             );
             assert!(
                 texts.iter().any(|t| t == "Abandon & Unlock"),
@@ -4898,7 +4908,7 @@ mod tests {
         assert!(!is_err);
         assert_eq!(
             toast_msg,
-            "Cleared unbroadcast transfer and unlocked your Saving balance."
+            "Unlocked local Saving balance (note: this does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed)."
         );
 
         {

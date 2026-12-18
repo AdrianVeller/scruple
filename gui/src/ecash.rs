@@ -359,7 +359,7 @@ impl Default for EcashUiState {
             send_show_code: false,
             last_sent_token: None,
             receive_input: String::new(),
-            receive_auto_join: true,
+            receive_auto_join: false,
             receive_in_flight: false,
             last_received: None,
             awaiting_paste: false,
@@ -531,6 +531,7 @@ impl EcashUiState {
         self.send_in_flight = false;
         self.send_reclaiming = false;
         self.send_show_code = false;
+        self.receive_auto_join = false;
         self.receive_in_flight = false;
         self.last_received = None;
         self.deposit_fed_id = None;
@@ -697,6 +698,7 @@ impl EcashUiState {
                             let fed_name = self.fed_name(&fed_id);
                             self.receive_input.zeroize();
                             self.receive_input.clear();
+                            self.receive_auto_join = false;
                             self.receive_in_flight = false;
                             self.last_received = Some(ReceivedPaymentSummary {
                                 amount_grains,
@@ -2021,5 +2023,17 @@ mod tests {
             HashMap::new(),
         );
         assert!(ui.failed_deposit_claims.is_empty());
+    }
+
+    #[test]
+    fn receive_auto_join_defaults_to_false_and_resets_on_close() {
+        let mut ui = EcashUiState::default();
+        assert!(
+            !ui.receive_auto_join,
+            "receive_auto_join must default to false to prevent automatic outbound requests on untrusted tokens"
+        );
+        ui.receive_auto_join = true;
+        ui.close_and_zeroize();
+        assert!(!ui.receive_auto_join);
     }
 }

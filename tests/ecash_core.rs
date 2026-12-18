@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use scruple::crypto::{format_address, format_address_bech32m, generate_keypair_from_seed};
+use scruple::crypto::{format_address, format_address_bech32m};
 use scruple::ecash::{
     decode_token_preview, ecash_network_dir, normalize_token_input, parse_mint_urls,
     rekey_ecash_passphrase, CustodyMode, EcashActivityKind, EcashActivityRecord, EcashError,
@@ -18,9 +18,9 @@ use scruple::params::{
 use scruple::wallet::Wallet as L1Wallet;
 
 use scruple_cash_core::{
-    compute_federation_id, CompactNote, CustodyConfig, FederationInfo, FeePolicy,
-    GuardianDescriptor, L1Policy, MintLimits, MintQuote, Network as CoreNetwork, RetiredTreeInfo,
-    TokenV1, TreesInfo, BEARER_LOCK_HASH, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
+    CompactNote, CustodyConfig, FederationInfo, FeePolicy, GuardianDescriptor, L1Policy,
+    MintLimits, MintQuote, Network as CoreNetwork, RetiredTreeInfo, TokenV1, TreesInfo,
+    BEARER_LOCK_HASH, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_wallet::{
     FederationRecord, PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, WalletNote,
@@ -860,137 +860,69 @@ fn activity_and_outgoing_records_sorted_newest_first() {
 }
 
 #[test]
-fn receive_auto_join_rejects_mismatched_fed_id_and_network_without_polluting_store() {
-    use std::io::{Read, Write};
+fn receive_auto_join_rejects_untrusted_ssrf_and_plain_http_gateways_without_connecting() {
     use std::net::TcpListener;
-    use std::thread;
 
     let (tmp_dir, wallet_path) = temp_wallet_path("autojoin_guard");
     let (l1_wallet, _phrase) = L1Wallet::create_new();
 
-    // Build a valid FederationInfo with a DIFFERENT fed_id than the token advertises.
-    let (cold_pk, _cold_sk) = generate_keypair_from_seed([0x11; 32]);
-    let (hot_pk, _hot_sk) = generate_keypair_from_seed([0x22; 32]);
-    let g = GuardianDescriptor {
-        guardian_id: 0,
-        name: "mock-g0".into(),
-        url: "http://127.0.0.1:1".into(),
-        mldsa65_pk: vec![0xab; 1952],
-        cold_master_pk: cold_pk,
-        hot_master_pk: hot_pk,
-    };
-    let server_fed_id =
-        compute_federation_id(1, 1, SUITE_PQ_STARK_BLAKE3, std::slice::from_ref(&g)).unwrap();
-    let info = FederationInfo {
-        federation_id: server_fed_id,
-        network: CoreNetwork::Testnet,
-        suite_id: SUITE_PQ_STARK_BLAKE3,
-        status: FederationStatus::Active,
-        migration_target_fed_id: None,
-        migration_deadline_unix: None,
-        custody: CustodyConfig {
-            mode: CustodyMode::SingleNodeDev,
-            threshold: 1,
-            guardians_total: 1,
-            guardians: vec![g],
-            cold_vault_addrs: vec![],
-            hot_pool_addrs: vec![],
-            hot_pool_cap_grains: 0,
-            hot_hourly_rate_limit_grains: 0,
-            hot_daily_rate_limit_grains: 0,
-            hot_refill_threshold_grains: 0,
-        },
-        trees: TreesInfo {
-            active_tree_id: 0,
-            retired_trees: vec![],
-        },
-        fees: FeePolicy {
-            swap_fee_grains: 1,
-            min_melt_fee_reserve_grains: 5_000,
-        },
-        limits: MintLimits {
-            min_mint_grains: 5_000,
-            max_mint_grains: 100_000_000_000,
-            min_melt_grains: 5_000,
-            max_melt_grains: 50_000_000_000,
-            max_stark_proof_bytes: 65_536,
-            max_total_deposits_grains: None,
-        },
-        l1_policy: L1Policy {
-            standard_confirmations: 1,
-            fast_confirmations: None,
-            fast_mint_max_grains: 0,
-            melt_batch_interval_secs: 120,
-            melt_timeout_secs: 86_400,
-            late_deposit_monitor_secs: 2_592_000,
-        },
-        epoch_id: 1,
-        epoch_timestamp: 1_750_000_000,
-        bft_epoch_seq: None,
-    };
-    let body = serde_json::to_string(&info).unwrap();
-
+    // Bind a nonblocking loopback listener to prove receive(..., true) NEVER connects to
+    // plain-HTTP or loopback/private token gateways (Blocking #2 SSRF protection).
+    // Post-validation fed_id/network mismatch & bait-and-switch rollback behavior is verified
+    // directly by unit test
+    // `ecash::session::tests::auto_join_token_gateway_checks_fed_id_network_and_rolls_back_bait_and_switch`.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let server_handle = thread::spawn(move || {
-        // Serve 2 requests (one for Testnet fed_id mismatch, one for Devnet network mismatch).
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
 
-    let gateway_url = format!("http://{addr}");
-    // Token claims a DIFFERENT fed_id than `server_fed_id`.
-    let mismatched_token = sample_token([0x99; 32], &gateway_url, "spoof", &[10_000]);
+    let http_loopback = format!("http://{addr}");
+    let https_loopback = format!("https://{addr}");
+    let fed_id = [0x99; 32];
+    let http_token = sample_token(fed_id, &http_loopback, "ssrf", &[10_000]);
 
     // 1. auto_join=false rejects unknown federation immediately without hitting network.
     let mut session = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
     assert!(matches!(
-        session.receive(&mismatched_token, false),
+        session.receive(&http_token, false),
         Err(EcashError::FederationNotFound(_))
     ));
 
-    // 2. auto_join=true probes gateway, detects fed_id mismatch, rejects, and leaves federations empty!
-    let err = session.receive(&mismatched_token, true).unwrap_err();
-    assert!(matches!(err, EcashError::InvalidToken(_)));
-    assert!(session.snapshot().federations.is_empty());
-    drop(session);
-
-    // 3. On Devnet, auto_join=true probes gateway returning Testnet and rejects network mismatch!
-    let matching_fed_token = sample_token(server_fed_id, &gateway_url, "wrongnet", &[10_000]);
-    let mut dev_session =
-        EcashSession::open(&wallet_path, &l1_wallet, Network::Devnet, None).unwrap();
-    let err = dev_session.receive(&matching_fed_token, true).unwrap_err();
-    assert!(matches!(err, EcashError::InvalidArgument(_)));
-    assert!(dev_session.snapshot().federations.is_empty());
-
-    // 4. Rejects comma/whitespace multi-URL or non-HTTP gateway_url before any network call.
-    let multi_url_token = sample_token(
-        server_fed_id,
+    // 2. auto_join=true rejects plain HTTP, loopback, private/link-local/CGNAT/ULA,
+    //    IPv4-mapped IPv6, userinfo, multi-URL, and non-HTTPS schemes BEFORE any TCP connect,
+    //    and leaves the federation store completely empty.
+    for blocked_url in [
+        http_loopback.as_str(),
+        https_loopback.as_str(),
+        "http://mint.example.com",
+        "https://user:pass@mint.example.com",
+        "https://localhost:8080",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://192.168.1.1",
+        "https://169.254.169.254",
+        "https://100.64.0.1",
+        "https://[fc00::1]",
+        "https://[fe80::1]",
+        "https://[::ffff:127.0.0.1]",
         "https://a.mint,https://b.mint",
-        "multi",
-        &[10_000],
-    );
-    assert!(matches!(
-        dev_session.receive(&multi_url_token, true),
-        Err(EcashError::InvalidToken(_))
-    ));
-    let bad_scheme_token = sample_token(server_fed_id, "ftp://evil.mint", "scheme", &[10_000]);
-    assert!(matches!(
-        dev_session.receive(&bad_scheme_token, true),
-        Err(EcashError::InvalidToken(_))
-    ));
+        "ftp://evil.mint",
+    ] {
+        let tok = sample_token(fed_id, blocked_url, "blocked", &[10_000]);
+        let err = session.receive(&tok, true).unwrap_err();
+        assert!(
+            matches!(err, EcashError::InvalidToken(_)),
+            "expected InvalidToken for blocked token gateway URL {blocked_url:?}, got {err:?}"
+        );
+    }
 
-    drop(dev_session);
-    server_handle.join().unwrap();
+    assert!(session.snapshot().federations.is_empty());
+    assert!(session.snapshot().selected_fed_id.is_none());
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "token auto-join must not initiate any TCP connection to blocked loopback URLs"
+    );
+
+    drop(session);
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
@@ -1111,129 +1043,32 @@ fn userinfo_url_cannot_spoof_default_testnet_mint() {
 }
 
 #[test]
-fn receive_auto_join_bait_and_switch_gateway_leaves_store_clean() {
-    use std::io::{Read, Write};
+fn receive_auto_join_blocks_loopback_gateway_before_probing_and_leaves_store_clean() {
     use std::net::TcpListener;
-    use std::thread;
 
     let (tmp_dir, wallet_path) = temp_wallet_path("bait_and_switch");
     let (l1_wallet, _phrase) = L1Wallet::create_new();
 
-    let (cold_a, _) = generate_keypair_from_seed([0x31; 32]);
-    let (hot_a, _) = generate_keypair_from_seed([0x32; 32]);
-    let (cold_b, _) = generate_keypair_from_seed([0x41; 32]);
-    let (hot_b, _) = generate_keypair_from_seed([0x42; 32]);
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let gateway_url = format!("http://{addr}");
 
-    let make_info = |cold: [u8; 83], hot: [u8; 83], url: &str| {
-        let g = GuardianDescriptor {
-            guardian_id: 0,
-            name: "g0".into(),
-            url: url.to_string(),
-            mldsa65_pk: vec![0xaa; 1952],
-            cold_master_pk: cold,
-            hot_master_pk: hot,
-        };
-        let fed_id =
-            compute_federation_id(1, 1, SUITE_PQ_STARK_BLAKE3, std::slice::from_ref(&g)).unwrap();
-        FederationInfo {
-            federation_id: fed_id,
-            network: CoreNetwork::Testnet,
-            suite_id: SUITE_PQ_STARK_BLAKE3,
-            status: FederationStatus::Active,
-            migration_target_fed_id: None,
-            migration_deadline_unix: None,
-            custody: CustodyConfig {
-                mode: CustodyMode::SingleNodeDev,
-                threshold: 1,
-                guardians_total: 1,
-                guardians: vec![g],
-                cold_vault_addrs: vec![],
-                hot_pool_addrs: vec![],
-                hot_pool_cap_grains: 0,
-                hot_hourly_rate_limit_grains: 0,
-                hot_daily_rate_limit_grains: 0,
-                hot_refill_threshold_grains: 0,
-            },
-            trees: TreesInfo {
-                active_tree_id: 0,
-                retired_trees: vec![],
-            },
-            fees: FeePolicy {
-                swap_fee_grains: 1,
-                min_melt_fee_reserve_grains: 5_000,
-            },
-            limits: MintLimits {
-                min_mint_grains: 5_000,
-                max_mint_grains: 100_000_000_000,
-                min_melt_grains: 5_000,
-                max_melt_grains: 50_000_000_000,
-                max_stark_proof_bytes: 65_536,
-                max_total_deposits_grains: None,
-            },
-            l1_policy: L1Policy {
-                standard_confirmations: 1,
-                fast_confirmations: None,
-                fast_mint_max_grains: 0,
-                melt_batch_interval_secs: 120,
-                melt_timeout_secs: 86_400,
-                late_deposit_monitor_secs: 2_592_000,
-            },
-            epoch_id: 1,
-            epoch_timestamp: 1_750_000_000,
-            bft_epoch_seq: None,
-        }
-    };
-
-    let info_a = make_info(cold_a, hot_a, &gateway_url);
-    let info_b = make_info(cold_b, hot_b, &gateway_url);
-    assert_ne!(info_a.federation_id, info_b.federation_id);
-
-    let body_a = serde_json::to_string(&info_a).unwrap();
-    let body_b = serde_json::to_string(&info_b).unwrap();
-
-    // Stateful malicious server: returns info_a on initial probe, then switches to info_b on join!
-    let server_handle = thread::spawn(move || {
-        for req_idx in 0..3 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let resp = if req.contains("GET /v1/info") {
-                let body = if req_idx == 0 { &body_a } else { &body_b };
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-            } else {
-                let err = r#"{"code":500,"detail":"switched"}"#;
-                format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    err.len(),
-                    err
-                )
-            };
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-
-    let tok_a = sample_token(info_a.federation_id, &gateway_url, "bait", &[10_000]);
+    let tok_a = sample_token([0x31; 32], &gateway_url, "bait", &[10_000]);
     let mut session = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
-    assert!(session.receive(&tok_a, true).is_err());
+    let err = session.receive(&tok_a, true).unwrap_err();
+    assert!(matches!(err, EcashError::InvalidToken(_)));
 
-    // Store & metadata must remain completely unpolluted (zero rogue federation persisted).
+    // Listener must never have received a connection, and store/metadata must remain clean.
+    assert!(matches!(
+        listener.accept(),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
     let snap = session.snapshot();
     assert!(snap.federations.is_empty());
     assert!(snap.selected_fed_id.is_none());
 
     drop(session);
-    let _ = server_handle.join();
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 

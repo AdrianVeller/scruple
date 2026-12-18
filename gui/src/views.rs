@@ -5503,28 +5503,13 @@ impl ScrupleApp {
         // ADVANCED / RECOVERY (COLLAPSED BY DEFAULT, flat on card)
         let pending_meta = {
             let guard = self.active_wallet.lock().unwrap();
-            guard.as_ref().map(|aw| {
-                let unconfirmed_active = aw
-                    .wallet
-                    .tx_history
-                    .iter()
-                    .filter(|e| {
-                        !e.confirmed
-                            && !crate::ecash_view::tx_status_is_invalidated(
-                                aw.wallet.tx_statuses.get(&e.txid_hex),
-                            )
-                    })
-                    .count();
-                (
-                    aw.name.clone(),
-                    aw.wallet.pending_spent.len(),
-                    unconfirmed_active,
-                )
-            })
+            guard
+                .as_ref()
+                .map(|aw| (aw.name.clone(), aw.wallet.pending_spent.len()))
         };
-        if let Some((wallet_name, lock_count, unconfirmed_active)) = pending_meta {
+        if let Some((wallet_name, lock_count)) = pending_meta {
             let pending_outgoing = snap.wallet_balance.map(|b| b.pending_outgoing).unwrap_or(0);
-            let has_pending = lock_count > 0 || pending_outgoing > 0 || unconfirmed_active > 0;
+            let has_pending = lock_count > 0 || pending_outgoing > 0;
             card(ui, p, |ui| {
                 egui::CollapsingHeader::new(
                     RichText::new("Advanced / Recovery")
@@ -5535,12 +5520,15 @@ impl ScrupleApp {
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Escape hatch: only use if a broadcast transaction was dropped from the mempool.",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Escape hatch: clears local pending outgoing UTXO locks without marking transaction history abandoned. Unlocking locks does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed.",
+                            )
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_muted),
                         )
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(p.text_muted),
+                        .wrap(),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -5580,35 +5568,20 @@ impl ScrupleApp {
                                     None,
                                     Some(p.warning),
                                 )
+                                .on_hover_text(
+                                    "Release local pending outgoing UTXO locks only (does not cancel a broadcast transaction on the network or mark history abandoned)",
+                                )
                                 .clicked()
                                 {
-                                    let abandoned_ids: Vec<String> = {
+                                    {
                                         let mut guard = self.active_wallet.lock().unwrap();
                                         if let Some(aw) = guard.as_mut() {
                                             aw.wallet.clear_pending_spent();
                                             let _ = aw.save_locked();
-                                            aw.wallet
-                                                .tx_statuses
-                                                .iter()
-                                                .filter(|(_, st)| {
-                                                    crate::ecash_view::tx_status_is_invalidated(
-                                                        Some(*st),
-                                                    )
-                                                })
-                                                .map(|(id, _)| id.clone())
-                                                .collect()
-                                        } else {
-                                            Vec::new()
                                         }
-                                    };
-                                    self.ecash.clear_paid_deposit_tracking(
-                                        "",
-                                        &[],
-                                        &[],
-                                        &abandoned_ids,
-                                    );
+                                    }
                                     self.mark_wallet_dirty();
-                                    self.set_ok("Cleared pending outgoing UTXO locks.");
+                                    self.set_ok("Cleared pending outgoing UTXO locks (any already-broadcast transaction may still confirm on the network).");
                                 }
                             });
                         });

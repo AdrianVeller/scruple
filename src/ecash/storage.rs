@@ -149,9 +149,12 @@ pub fn write_file_atomic_0600(path: &Path, contents: &[u8]) -> Result<(), EcashE
         #[cfg(windows)]
         {
             if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
+                match replace_file_with_backup(&tmp_path, path) {
+                    Ok(()) => return Ok(()),
+                    Err(fallback_err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(EcashError::Io(fallback_err));
+                    }
                 }
             }
         }
@@ -433,4 +436,95 @@ pub fn rekey_outgoing_file(
     let records = load_outgoing(dir, old_passphrase)?;
     save_outgoing(dir, &records, new_passphrase)?;
     Ok(true)
+}
+
+/// Safe overwrite fallback for platforms where `fs::rename(tmp, path)` fails when `path` already
+/// exists (e.g. Windows): moves `path` to a sibling backup first, renames `tmp` into `path`,
+/// deletes the backup on success, and restores the backup if installing `tmp` fails.
+#[cfg(any(windows, test))]
+fn replace_file_with_backup(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    let bak_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bak_name = format!(
+        ".{}.bak.{}.{bak_seq}",
+        path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ecash".to_string()),
+        std::process::id()
+    );
+    let bak_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(bak_name);
+
+    fs::rename(path, &bak_path)?;
+    match fs::rename(tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak_path);
+            Ok(())
+        }
+        Err(install_err) => match fs::rename(&bak_path, path) {
+            Ok(()) => Err(install_err),
+            Err(restore_err) => Err(std::io::Error::new(
+                install_err.kind(),
+                format!(
+                    "{install_err}; additionally failed to restore backup '{}': {restore_err}",
+                    bak_path.display()
+                ),
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_storage_dir(label: &str) -> PathBuf {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_ecash_storage_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn replace_file_with_backup_swaps_and_removes_backup_on_success() {
+        let dir = temp_storage_dir("swap_ok");
+        let target = dir.join("state.json");
+        let tmp = dir.join(".state.json.tmp");
+        fs::write(&target, b"old-data").unwrap();
+        fs::write(&tmp, b"new-data").unwrap();
+
+        replace_file_with_backup(&tmp, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-data");
+        assert!(!tmp.exists());
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_with_backup_restores_original_on_install_failure() {
+        let dir = temp_storage_dir("swap_fail");
+        let target = dir.join("state.json");
+        let missing_tmp = dir.join(".state.json.missing_tmp");
+        fs::write(&target, b"precious-original-data").unwrap();
+
+        let err = replace_file_with_backup(&missing_tmp, &target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&target).unwrap(), b"precious-original-data");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

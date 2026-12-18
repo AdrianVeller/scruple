@@ -199,9 +199,12 @@ pub(crate) enum DepositL1PaymentState {
     /// A live (mint-recognized, local mempool, `chain_history`, confirmed in `tx_history`, or
     /// active in-session) L1 payment exists.
     Live(String),
-    /// Only orphaned / unbroadcast local wallet tx(s) exist (`dep.state == Unpaid`,
-    /// `dep.l1_txid.is_none()`, unconfirmed in local wallet, and absent from both local mempool
-    /// and `chain_history`).
+    /// Unconfirmed local wallet tx(s) not currently present in the local node's mempool or
+    /// `chain_history` (`dep.state == Unpaid`, `dep.l1_txid.is_none()`).
+    ///
+    /// Note: absence from the local node's in-memory/TTL-bound mempool does **not** guarantee
+    /// the transaction was never broadcast — it may have been evicted, cleared across a node
+    /// restart, or still be propagating/confirming on the network.
     OrphanedLocal(Vec<String>),
 }
 
@@ -945,6 +948,7 @@ impl ScrupleApp {
             });
             if let Some(text) = pasted {
                 self.ecash.receive_input = text.trim().to_string();
+                self.ecash.receive_auto_join = false;
                 self.ecash.awaiting_paste = false;
             }
         }
@@ -953,6 +957,7 @@ impl ScrupleApp {
         if let Some(scanner) = &self.ecash.webcam_scanner {
             if let Some(qr_text) = scanner.take_detected_qr() {
                 self.ecash.receive_input = qr_text.trim().to_string();
+                self.ecash.receive_auto_join = false;
                 if decode_token_preview(&self.ecash.receive_input).is_ok() {
                     self.ecash.stop_webcam();
                 }
@@ -1101,19 +1106,90 @@ impl ScrupleApp {
                                 ui.add_space(8.0);
                             });
 
+                            let raw_gateway_url = prev.gateway_url.trim();
+                            let has_gateway_url = !raw_gateway_url.is_empty();
+
                             if !known_mint {
-                                ui.checkbox(
-                                    &mut self.ecash.receive_auto_join,
-                                    format!("Add {mint_display} to receive this payment"),
-                                );
+                                egui::Frame::new()
+                                    .fill(p.tint(p.warning))
+                                    .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.label(
+                                            RichText::new("Unknown mint — confirmation required")
+                                                .font(FontId::new(12.5, font_semibold()))
+                                                .color(p.warning),
+                                        );
+                                        if has_gateway_url {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "This payment is from a federation you have not joined yet. No network request has been made. Verify the mint URL below before joining:",
+                                                    )
+                                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                                    .color(p.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(raw_gateway_url)
+                                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "This payment is from an unknown federation and does not include a mint URL. Add the federation manually in Mints before accepting.",
+                                                    )
+                                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                                    .color(p.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Federation ID: {}",
+                                                short(&prev.fed_id, 12)
+                                            ))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                        )
+                                        .on_hover_text(&prev.fed_id);
+                                    });
+
+                                if has_gateway_url {
+                                    ui.checkbox(
+                                        &mut self.ecash.receive_auto_join,
+                                        format!(
+                                            "I trust this mint URL and want to join {mint_display} to accept this payment"
+                                        ),
+                                    );
+                                }
                             }
 
                             let busy = self.ecash.busy_label.is_some();
-                            let can_claim = !busy && (known_mint || self.ecash.receive_auto_join);
+                            let can_claim = !busy
+                                && (known_mint || (has_gateway_url && self.ecash.receive_auto_join));
+                            let accept_label = if known_mint {
+                                format!("Accept {}", fmt_xsl_clean(prev.total_amount_grains))
+                            } else {
+                                format!(
+                                    "Join Mint & Accept {}",
+                                    fmt_xsl_clean(prev.total_amount_grains)
+                                )
+                            };
                             if action_button(
                                 ui,
                                 p,
-                                &format!("Accept {}", fmt_xsl_clean(prev.total_amount_grains)),
+                                &accept_label,
                                 Some(Icon::Check),
                                 ButtonTone::Primary,
                                 can_claim,
@@ -1122,7 +1198,8 @@ impl ScrupleApp {
                             .clicked()
                             {
                                 let tok = Zeroizing::new(trimmed.clone());
-                                let auto_join = self.ecash.receive_auto_join;
+                                let auto_join = !known_mint && self.ecash.receive_auto_join;
+                                self.ecash.receive_auto_join = false;
                                 self.ecash.receive_in_flight = true;
                                 self.ecash.send_command(
                                     EcashCommand::ReceiveToken {
@@ -1147,6 +1224,7 @@ impl ScrupleApp {
                                 {
                                     self.ecash.receive_input.zeroize();
                                     self.ecash.receive_input.clear();
+                                    self.ecash.receive_auto_join = false;
                                 }
                             });
                         });
@@ -1198,6 +1276,7 @@ impl ScrupleApp {
                                     {
                                         self.ecash.receive_input.zeroize();
                                         self.ecash.receive_input.clear();
+                                        self.ecash.receive_auto_join = false;
                                     }
                                 },
                             );
@@ -2294,7 +2373,7 @@ impl ScrupleApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Not broadcast (offline)")
+                        RichText::new("Not in local mempool")
                             .font(FontId::new(13.0, font_semibold()))
                             .color(p.warning),
                     );
@@ -2304,7 +2383,7 @@ impl ScrupleApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "This transfer was never broadcast to the network and no funds were sent. Abandon it to unlock your Saving balance.",
+                                "This unconfirmed transfer is not currently in your local node's mempool (it may have been evicted, cleared by a node restart, or never relayed — it could still confirm on the network). Abandoning only unlocks your local Saving UTXOs and does not cancel a broadcast transaction on the network; if it confirms later, it will still appear as confirmed.",
                             )
                             .font(FontId::new(12.5, FontFamily::Proportional))
                             .color(p.text_secondary),
@@ -2321,6 +2400,9 @@ impl ScrupleApp {
                     ButtonTone::Primary,
                     true,
                     true,
+                )
+                .on_hover_text(
+                    "Unlock local Saving UTXOs and mark this unconfirmed transfer abandoned locally. Does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed.",
                 )
                 .clicked()
                 {
@@ -2586,7 +2668,7 @@ impl ScrupleApp {
 
     /// True iff `dep` is genuinely funded on L1 (either the mint already observed it as
     /// `SeenMempool`/`Paid`, or a live mempool/chain/confirmed/session L1 payment exists).
-    /// Never counts unfunded `Unpaid` quotes or orphaned/unbroadcast local txs as pending eCash.
+    /// Never counts unfunded `Unpaid` quotes or local txs absent from the local mempool as pending eCash.
     pub(crate) fn is_deposit_funded(
         &self,
         dep: &PendingDepositView,
@@ -2603,8 +2685,8 @@ impl ScrupleApp {
     }
 
     /// True iff `dep` should be shown in `In-progress transfers` (active, and not an unfunded
-    /// `Unpaid` quote that the user explicitly cancelled or dismissed). Orphaned/unbroadcast
-    /// local txs remain visible until the user clicks `Abandon & Unlock`.
+    /// `Unpaid` quote that the user explicitly cancelled or dismissed). Unconfirmed local txs
+    /// missing from the local mempool remain visible until confirmed or unlocked via `Abandon & Unlock`.
     pub(crate) fn is_deposit_visible_inflight(
         &self,
         dep: &PendingDepositView,
@@ -2701,9 +2783,12 @@ impl ScrupleApp {
         self.ecash.deposit_show_external = false;
     }
 
-    /// Abandon ALL orphaned/unbroadcast unconfirmed local L1 transactions paying `dep.address`,
-    /// persist the wallet, unlock `pending_spent`, clear local deposit tracking maps, and dismiss
-    /// `dep.quote_id` so the stuck transfer vanishes immediately.
+    /// Locally abandon unconfirmed L1 transactions paying `dep.address` that are not currently in
+    /// the local mempool, persist the wallet, unlock `pending_spent`, clear local deposit tracking
+    /// maps, and dismiss `dep.quote_id`.
+    ///
+    /// Note: this only releases local locks and does not cancel an already-broadcast transaction
+    /// on the network; if it confirms later, wallet reconciliation promotes it back to confirmed.
     pub(crate) fn abandon_orphaned_deposit(
         &mut self,
         dep: &PendingDepositView,
@@ -2750,9 +2835,11 @@ impl ScrupleApp {
         self.mark_wallet_dirty();
 
         match save_res {
-            Ok(()) => self.set_ok("Cleared unbroadcast transfer and unlocked your Saving balance."),
+            Ok(()) => self.set_ok(
+                "Unlocked local Saving balance (note: this does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed).",
+            ),
             Err(e) => self.set_err(format!(
-                "Cleared unbroadcast transfer, but wallet save failed: {e}"
+                "Unlocked local transfer state, but wallet save failed: {e}"
             )),
         }
         abandoned
@@ -2800,7 +2887,7 @@ impl ScrupleApp {
                     None
                 };
                 let (status, status_color) = if is_orphaned_local {
-                    ("Not broadcast (offline)".to_string(), p.warning)
+                    ("Not in local mempool".to_string(), p.warning)
                 } else if is_expired_unpaid {
                     ("Expired".to_string(), p.text_muted)
                 } else if claim_failure.is_some() {
@@ -2862,6 +2949,10 @@ impl ScrupleApp {
                             );
                             if let Some(err_msg) = &claim_failure {
                                 status_resp.on_hover_text(err_msg);
+                            } else if is_orphaned_local {
+                                status_resp.on_hover_text(
+                                    "Not currently in your local node's mempool (may have been evicted, cleared by a restart, or still confirm on the network).",
+                                );
                             }
                         },
                         |ui| {
@@ -2874,7 +2965,7 @@ impl ScrupleApp {
                                     Some(p.warning),
                                 )
                                 .on_hover_text(
-                                    "Clear unbroadcast local transaction(s) and unlock your Saving balance",
+                                    "Unlock local Saving UTXOs and mark abandoned locally. Does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed.",
                                 )
                                 .clicked()
                                 {
@@ -3720,7 +3811,8 @@ impl ScrupleApp {
     ///   being an unconfirmed-and-absent local wallet tx (and before quote expiry).
     /// - **OrphanedLocal**: `dep.state == Unpaid && dep.l1_txid.is_none()`, and every matched
     ///   non-invalidated local wallet tx (`pending_tx_raw` / `tx_history`) is unconfirmed AND
-    ///   absent from both local mempool and `chain_history`.
+    ///   not currently in the local node mempool or `chain_history` (may have been evicted,
+    ///   cleared across a restart, or never relayed, and may still confirm on the network).
     pub(crate) fn classify_deposit_l1_payment(
         &self,
         dep: &PendingDepositView,
@@ -3864,7 +3956,9 @@ impl ScrupleApp {
                         if entry.direction != TxDirection::Sent {
                             continue;
                         }
-                        if tx_status_is_invalidated(aw.wallet.tx_statuses.get(&entry.txid_hex)) {
+                        if !entry.confirmed
+                            && tx_status_is_invalidated(aw.wallet.tx_statuses.get(&entry.txid_hex))
+                        {
                             continue;
                         }
                         if address_matches_target(
@@ -4100,7 +4194,9 @@ impl ScrupleApp {
                     if entry.direction != TxDirection::Sent {
                         continue;
                     }
-                    if tx_status_is_invalidated(aw.wallet.tx_statuses.get(&entry.txid_hex)) {
+                    if !entry.confirmed
+                        && tx_status_is_invalidated(aw.wallet.tx_statuses.get(&entry.txid_hex))
+                    {
                         continue;
                     }
                     if address_matches_target(

@@ -15,8 +15,9 @@ const TOKEN_URI_PREFIXES: &[&str] = &[
 ];
 
 fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&input[prefix.len()..])
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        input.get(prefix.len()..)
     } else {
         None
     }
@@ -103,4 +104,45 @@ pub(crate) fn compute_token_nullifiers(
     }
 
     Ok((tree_id, leaf_indices, nullifiers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_token_input_handles_multibyte_utf8_across_prefix_boundaries() {
+        // Construct strings whose multibyte UTF-8 characters straddle byte offsets
+        // 6 ("ecash:" / "scash:"), 7, 8 ("scruple:"), 14 ("scruple:ecash:"), and 16 ("scruple://ecash:").
+        let cases = [
+            "aaaaaébcdefghijklm",       // 2-byte 'é' spans bytes 5..7 (crosses 6)
+            "aaaaaaébcdefghijklm",      // 2-byte 'é' spans bytes 6..8 (crosses 7)
+            "aaaaaaaébcdefghijklm",     // 2-byte 'é' spans bytes 7..9 (crosses 8)
+            "aaaaaaaaaaaaaébcdefgh",    // 2-byte 'é' spans bytes 13..15 (crosses 14)
+            "aaaaaaaaaaaaaaaébcdef",    // 2-byte 'é' spans bytes 15..17 (crosses 16)
+            "日本語テスト文字列データ", // 3-byte chars crossing 7, 8, 14, 16
+            "🚀🚀🚀🚀🚀",               // 4-byte emoji crossing 6, 7, 14
+            "a🚀🚀🚀🚀🚀",              // 4-byte emoji crossing 7, 8, 16
+            "scruple://ecash/🚀token",  // valid ASCII prefix followed by multibyte UTF-8
+            "SCRUPLE:ECASH:日本語",     // uppercase prefix followed by multibyte UTF-8
+        ];
+        for raw in cases {
+            let norm = normalize_token_input(raw).expect("non-empty UTF-8 input must not panic");
+            assert!(!norm.is_empty());
+            // Decoding invalid UTF-8 tokens must return Err(InvalidToken), never panic.
+            assert!(matches!(
+                decode_token_preview(raw),
+                Err(EcashError::InvalidToken(_))
+            ));
+        }
+
+        assert_eq!(
+            normalize_token_input("  SCRUPLE://ECASH/scashAtest  ").unwrap(),
+            "scashAtest"
+        );
+        assert_eq!(
+            normalize_token_input("scruple://ecash/🚀token").unwrap(),
+            "🚀token"
+        );
+    }
 }

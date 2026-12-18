@@ -1184,13 +1184,17 @@ impl ScrupleApp {
                                         } else if let Err(e) =
                                             aw.wallet.save_encrypted(&aw.path, &pass_z)
                                         {
-                                            let _ = scruple::ecash::rekey_ecash_passphrase(
+                                            match scruple::ecash::rekey_ecash_passphrase(
                                                 &aw.path,
                                                 &aw.wallet,
                                                 Some(pass_z.as_str()),
                                                 old_pass_str,
-                                            );
-                                            Err(e.to_string())
+                                            ) {
+                                                Ok(_) => Err(e.to_string()),
+                                                Err(rb_err) => Err(format!(
+                                                    "{e} (additionally, failed to roll back Spending (eCash) encryption: {rb_err})"
+                                                )),
+                                            }
                                         } else {
                                             aw.encrypted = true;
                                             aw.passphrase = Some(pass_z);

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,16 +85,32 @@ fn parse_hash32(hex_str: &str) -> Result<Hash32, EcashError> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedGatewayUrl {
+    normalized: String,
+    is_https: bool,
+    host: String,
+    is_ipv6_literal: bool,
+}
+
+fn strip_scheme_ignore_ascii_case<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
+    let head = input.get(..scheme.len())?;
+    if head.eq_ignore_ascii_case(scheme) {
+        input.get(scheme.len()..)
+    } else {
+        None
+    }
+}
+
 fn extract_host(url: &str) -> String {
     let trimmed = url.trim();
-    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let without_scheme = strip_scheme_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_scheme_ignore_ascii_case(trimmed, "http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(rest) = host_port.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
@@ -103,26 +120,254 @@ fn extract_host(url: &str) -> String {
     host.trim().to_ascii_lowercase()
 }
 
-fn validate_single_gateway_url(raw: &str) -> Result<String, EcashError> {
+fn validate_port_str(port_str: &str, full_url: &str) -> Result<(), EcashError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway_url '{full_url}' contains an invalid port"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        EcashError::InvalidToken(format!(
+            "gateway_url '{full_url}' contains an out-of-range port"
+        ))
+    })?;
+    if port == 0 {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway_url '{full_url}' must not use port 0"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(EcashError::InvalidToken(
             "token does not include a gateway_url to auto-join its mint".into(),
         ));
     }
-    if trimmed.contains(',') || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.contains(',')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(EcashError::InvalidToken(
-            "token gateway_url must be a single URL without commas or whitespace".into(),
+            "token gateway_url must be a single URL without commas, backslashes, or whitespace"
+                .into(),
         ));
     }
-    let has_http_scheme = (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
-        || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"));
-    if !has_http_scheme || extract_host(trimmed).is_empty() {
+    let (is_https, without_scheme) =
+        if let Some(rest) = strip_scheme_ignore_ascii_case(trimmed, "https://") {
+            (true, rest)
+        } else if let Some(rest) = strip_scheme_ignore_ascii_case(trimmed, "http://") {
+            (false, rest)
+        } else {
+            return Err(EcashError::InvalidToken(format!(
+                "token gateway_url '{trimmed}' must be a valid http:// or https:// URL"
+            )));
+        };
+
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
         return Err(EcashError::InvalidToken(format!(
-            "token gateway_url '{trimmed}' must be a valid http:// or https:// URL"
+            "token gateway_url '{trimmed}' is missing a host"
         )));
     }
-    Ok(trimmed.to_string())
+    if authority.contains('@') {
+        return Err(EcashError::InvalidToken(format!(
+            "token gateway_url '{trimmed}' must not contain userinfo ('@')"
+        )));
+    }
+
+    let (host, is_ipv6_literal) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return Err(EcashError::InvalidToken(format!(
+                "token gateway_url '{trimmed}' has an unclosed IPv6 host literal"
+            )));
+        };
+        let ip_part = &rest[..close_idx];
+        let after = &rest[close_idx + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(EcashError::InvalidToken(format!(
+                    "token gateway_url '{trimmed}' has invalid characters after IPv6 host"
+                )));
+            };
+            validate_port_str(port_str, trimmed)?;
+        }
+        if ip_part.is_empty() || ip_part.parse::<Ipv6Addr>().is_err() {
+            return Err(EcashError::InvalidToken(format!(
+                "token gateway_url '{trimmed}' contains an invalid IPv6 host literal"
+            )));
+        }
+        (ip_part.to_ascii_lowercase(), true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(EcashError::InvalidToken(format!(
+                "token gateway_url '{trimmed}' contains misplaced brackets in host"
+            )));
+        }
+        let mut parts = authority.split(':');
+        let host_part = parts.next().unwrap_or("");
+        if let Some(port_str) = parts.next() {
+            if parts.next().is_some() {
+                return Err(EcashError::InvalidToken(format!(
+                    "token gateway_url '{trimmed}' contains an invalid host:port authority"
+                )));
+            }
+            validate_port_str(port_str, trimmed)?;
+        }
+        if host_part.is_empty()
+            || !host_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+        {
+            return Err(EcashError::InvalidToken(format!(
+                "token gateway_url '{trimmed}' contains an invalid host"
+            )));
+        }
+        (host_part.to_ascii_lowercase(), false)
+    };
+
+    Ok(ParsedGatewayUrl {
+        normalized: trimmed.to_string(),
+        is_https,
+        host,
+        is_ipv6_literal,
+    })
+}
+
+fn is_forbidden_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        || ip.is_link_local() // 169.254.0.0/16
+        || ip.is_unspecified() // 0.0.0.0
+        || a == 0 // 0.0.0.0/8 ("this network")
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || ip.is_broadcast() // 255.255.255.255
+        || ip.is_multicast() // 224.0.0.0/4
+        || a >= 240 // 240.0.0.0/4 reserved
+}
+
+fn is_forbidden_public_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let is_ipv4_mapped = segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0xffff; // ::ffff:0:0/96
+    let is_ipv4_translated = segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0; // ::ffff:0:0:0/96
+    let is_ipv4_compatible = ip.to_ipv4().is_some(); // ::/96
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b; // 64:ff9b::/96
+    ip.is_loopback() // ::1
+        || ip.is_unspecified() // ::
+        || ip.is_multicast() // ff00::/8
+        || is_ula
+        || is_link_local
+        || is_ipv4_mapped
+        || is_ipv4_translated
+        || is_ipv4_compatible
+        || is_nat64
+}
+
+fn validate_single_gateway_url(raw: &str) -> Result<String, EcashError> {
+    Ok(parse_single_gateway_url(raw)?.normalized)
+}
+
+/// Strictly validate an untrusted token-supplied `gateway_url` before any outbound auto-join
+/// network request: requires `https://`, rejects userinfo (`@`), rejects local/internal hostnames
+/// (`localhost`, `.localhost`, `.local`, `.internal`), and rejects non-public IP literals
+/// (loopback, RFC1918 private, link-local, CGNAT, ULA, unspecified, IPv4-mapped IPv6, and
+/// non-canonical numeric IP encodings).
+fn validate_untrusted_token_gateway_url(raw: &str) -> Result<String, EcashError> {
+    let parsed = parse_single_gateway_url(raw)?;
+    if !parsed.is_https {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' must use https://",
+            parsed.normalized
+        )));
+    }
+    if parsed.is_ipv6_literal {
+        let v6: Ipv6Addr = parsed.host.parse().map_err(|_| {
+            EcashError::InvalidToken(format!(
+                "token auto-join gateway_url '{}' has an invalid IPv6 host",
+                parsed.normalized
+            ))
+        })?;
+        if is_forbidden_public_ipv6(v6) {
+            return Err(EcashError::InvalidToken(format!(
+                "token auto-join gateway_url '{}' points to a non-public IPv6 address",
+                parsed.normalized
+            )));
+        }
+        return Ok(parsed.normalized);
+    }
+
+    if !parsed
+        .host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' contains invalid host characters",
+            parsed.normalized
+        )));
+    }
+
+    let host_no_dot = parsed.host.trim_end_matches('.');
+    if host_no_dot.is_empty() || host_no_dot.starts_with('.') || host_no_dot.contains("..") {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' has an invalid hostname",
+            parsed.normalized
+        )));
+    }
+
+    if let Ok(v4) = host_no_dot.parse::<Ipv4Addr>() {
+        if is_forbidden_public_ipv4(v4) {
+            return Err(EcashError::InvalidToken(format!(
+                "token auto-join gateway_url '{}' points to a non-public IPv4 address",
+                parsed.normalized
+            )));
+        }
+        return Ok(parsed.normalized);
+    }
+
+    if host_no_dot == "localhost"
+        || host_no_dot.ends_with(".localhost")
+        || host_no_dot.ends_with(".local")
+        || host_no_dot.ends_with(".internal")
+    {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' targets a local or internal hostname",
+            parsed.normalized
+        )));
+    }
+
+    // Reject single-label hostnames (e.g. `metadata`, `2130706433`, `0x7f000001`) and
+    // non-canonical numeric IPv4 forms (e.g. `127.1`, `0177.0.0.1`, `0x7f.0.0.1`).
+    if !host_no_dot.contains('.') {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' must use a public domain name or public IP",
+            parsed.normalized
+        )));
+    }
+    let tld = host_no_dot.rsplit('.').next().unwrap_or("");
+    if tld.is_empty() || tld.as_bytes()[0].is_ascii_digit() {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{}' has a non-public or non-canonical numeric host",
+            parsed.normalized
+        )));
+    }
+
+    Ok(parsed.normalized)
 }
 
 fn url_matches_mint_host(mint_url: &str, urls: &[String]) -> bool {
@@ -368,15 +613,29 @@ impl EcashSession {
                 Ok(())
             }
             Err(err) => {
+                let mut rollback_errs = Vec::new();
                 if let Some(orig) = wallet_backup.as_deref() {
-                    let _ = write_file_atomic_0600(&wallet_path, orig);
+                    if let Err(rb_err) = write_file_atomic_0600(&wallet_path, orig) {
+                        rollback_errs.push(format!("{}: {rb_err}", wallet_path.display()));
+                    }
                 }
                 if let Some(orig) = outgoing_backup.as_deref() {
-                    let _ = write_file_atomic_0600(&outgoing_path, orig);
-                } else {
-                    let _ = fs::remove_file(&outgoing_path);
+                    if let Err(rb_err) = write_file_atomic_0600(&outgoing_path, orig) {
+                        rollback_errs.push(format!("{}: {rb_err}", outgoing_path.display()));
+                    }
+                } else if outgoing_path.exists() {
+                    if let Err(rb_err) = fs::remove_file(&outgoing_path) {
+                        rollback_errs.push(format!("remove {}: {rb_err}", outgoing_path.display()));
+                    }
                 }
-                Err(err)
+                if rollback_errs.is_empty() {
+                    Err(err)
+                } else {
+                    Err(EcashError::Storage(format!(
+                        "{err} (additionally, rollback failed: {})",
+                        rollback_errs.join("; ")
+                    )))
+                }
             }
         }
     }
@@ -658,6 +917,13 @@ impl EcashSession {
                 "at least one mint guardian URL is required".into(),
             ));
         }
+        let validated: Vec<String> = cleaned
+            .iter()
+            .map(|u| {
+                validate_single_gateway_url(u)
+                    .map_err(|e| EcashError::InvalidArgument(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if matches!(soft_cap_grains, Some(0)) {
             return Err(EcashError::InvalidArgument(
                 "soft balance cap must be greater than 0 grains".into(),
@@ -665,7 +931,7 @@ impl EcashSession {
         }
 
         let rt = runtime()?;
-        let info = rt.block_on(self.wallet.join_federation(&cleaned, soft_cap_grains))?;
+        let info = rt.block_on(self.wallet.join_federation(&validated, soft_cap_grains))?;
         let fed_hex = hex::encode(info.federation_id);
 
         let is_default = self
@@ -675,7 +941,7 @@ impl EcashSession {
             .get(&fed_hex)
             .map(|r| is_default_mint_urls(self.network, &r.guardian_urls))
             .unwrap_or(false)
-            || is_default_mint_urls(self.network, &cleaned);
+            || is_default_mint_urls(self.network, &validated);
         if is_default {
             self.meta.default_mint_dismissed = false;
         }
@@ -1220,9 +1486,97 @@ impl EcashSession {
         })
     }
 
+    fn rollback_wallet_and_meta(
+        &mut self,
+        wallet_backup: WalletData,
+        meta_backup: EcashMeta,
+    ) -> Vec<String> {
+        let mut rollback_errs = Vec::new();
+        *self.wallet.data_mut() = wallet_backup;
+        if let Err(err) = self.wallet.save() {
+            rollback_errs.push(format!("wallet state save: {err}"));
+        }
+        self.meta = meta_backup;
+        if let Err(err) = save_meta(&self.dir, &self.meta) {
+            rollback_errs.push(format!("meta.json save: {err}"));
+        }
+        rollback_errs
+    }
+
+    fn auto_join_token_gateway(
+        &mut self,
+        gateway_url: &str,
+        expected_fed_id: &str,
+        expected_fed_hash: Hash32,
+        enforce_public_guardian_urls: bool,
+    ) -> Result<(), EcashError> {
+        let rt = runtime()?;
+        let probe_client = FederationClient::new(vec![gateway_url.to_string()])?;
+        let probed = rt.block_on(probe_client.info())?;
+        if probed.network != to_core_network(self.network) {
+            return Err(EcashError::InvalidArgument(format!(
+                "token mint network '{}' does not match active network '{}'",
+                probed.network,
+                self.network.as_str()
+            )));
+        }
+        if probed.federation_id != expected_fed_hash {
+            return Err(EcashError::InvalidToken(format!(
+                "gateway '{gateway_url}' returned federation_id {} which does not match token fed_id {expected_fed_id}",
+                hex::encode(probed.federation_id),
+            )));
+        }
+        if enforce_public_guardian_urls {
+            for guardian in &probed.custody.guardians {
+                if !guardian.url.trim().is_empty() {
+                    validate_untrusted_token_gateway_url(&guardian.url)?;
+                }
+            }
+        }
+
+        // Guard against TOCTOU bait-and-switch between probe and join: snapshot state before
+        // joining and roll back if the joined federation does not match the token's fed_id & network.
+        let wallet_backup = self.wallet.data().clone();
+        let meta_backup = self.meta.clone();
+        let gateway_owned = gateway_url.to_string();
+        let joined = match self.join_federation(std::slice::from_ref(&gateway_owned), None, false) {
+            Ok(j) => j,
+            Err(e) => {
+                let rollback_errs = self.rollback_wallet_and_meta(wallet_backup, meta_backup);
+                if rollback_errs.is_empty() {
+                    return Err(e);
+                }
+                return Err(EcashError::Storage(format!(
+                    "{e} (additionally, rollback failed: {})",
+                    rollback_errs.join("; ")
+                )));
+            }
+        };
+        if joined.federation.federation_id != expected_fed_id
+            || joined.federation.network != self.network.as_str()
+        {
+            let rollback_errs = self.rollback_wallet_and_meta(wallet_backup, meta_backup);
+            let mut msg = format!(
+                "gateway '{gateway_url}' switched federation on join (expected {expected_fed_id} on {}, got {} on {})",
+                self.network.as_str(),
+                joined.federation.federation_id,
+                joined.federation.network
+            );
+            if !rollback_errs.is_empty() {
+                msg.push_str(&format!(
+                    " (additionally, rollback failed: {})",
+                    rollback_errs.join("; ")
+                ));
+            }
+            return Err(EcashError::InvalidToken(msg));
+        }
+        Ok(())
+    }
+
     /// Claim an incoming `scashA...` bearer token (or URI-prefixed variant) via mandatory
     /// swap-on-receipt, optionally auto-joining its advertised `gateway_url` after verifying
-    /// `federation_id` and `network` match. Records a `Received` entry in `activity.json`.
+    /// strict public-HTTPS safety, `federation_id`, and `network` match. Records a `Received`
+    /// entry in `activity.json`.
     pub fn receive(
         &mut self,
         raw_input: &str,
@@ -1236,55 +1590,8 @@ impl EcashSession {
             if !auto_join {
                 return Err(EcashError::FederationNotFound(preview.fed_id.clone()));
             }
-            let gateway_url = validate_single_gateway_url(&preview.gateway_url)?;
-            let rt = runtime()?;
-            let probe_client = FederationClient::new(vec![gateway_url.clone()])?;
-            let probed = rt.block_on(probe_client.info())?;
-            if probed.network != to_core_network(self.network) {
-                return Err(EcashError::InvalidArgument(format!(
-                    "token mint network '{}' does not match active network '{}'",
-                    probed.network,
-                    self.network.as_str()
-                )));
-            }
-            if probed.federation_id != expected_fed_hash {
-                return Err(EcashError::InvalidToken(format!(
-                    "gateway '{gateway_url}' returned federation_id {} which does not match token fed_id {}",
-                    hex::encode(probed.federation_id),
-                    preview.fed_id
-                )));
-            }
-
-            // Guard against TOCTOU bait-and-switch between probe and join: snapshot state before
-            // joining and roll back if the joined federation does not match the token's fed_id & network.
-            let wallet_backup = self.wallet.data().clone();
-            let meta_backup = self.meta.clone();
-            let joined = match self.join_federation(std::slice::from_ref(&gateway_url), None, false)
-            {
-                Ok(j) => j,
-                Err(e) => {
-                    *self.wallet.data_mut() = wallet_backup;
-                    let _ = self.wallet.save();
-                    self.meta = meta_backup;
-                    let _ = save_meta(&self.dir, &self.meta);
-                    return Err(e);
-                }
-            };
-            if joined.federation.federation_id != preview.fed_id
-                || joined.federation.network != self.network.as_str()
-            {
-                *self.wallet.data_mut() = wallet_backup;
-                let _ = self.wallet.save();
-                self.meta = meta_backup;
-                let _ = save_meta(&self.dir, &self.meta);
-                return Err(EcashError::InvalidToken(format!(
-                    "gateway '{gateway_url}' switched federation on join (expected {} on {}, got {} on {})",
-                    preview.fed_id,
-                    self.network.as_str(),
-                    joined.federation.federation_id,
-                    joined.federation.network
-                )));
-            }
+            let gateway_url = validate_untrusted_token_gateway_url(&preview.gateway_url)?;
+            self.auto_join_token_gateway(&gateway_url, &preview.fed_id, expected_fed_hash, true)?;
             auto_joined = true;
         }
 
@@ -2239,10 +2546,20 @@ pub fn rekey_ecash_passphrase(
     match commit_res {
         Ok(count) => Ok(count),
         Err(err) => {
+            let mut rollback_errs = Vec::new();
             for (path, orig_bytes) in written_backups.into_iter().rev() {
-                let _ = write_file_atomic_0600(&path, &orig_bytes);
+                if let Err(rb_err) = write_file_atomic_0600(&path, &orig_bytes) {
+                    rollback_errs.push(format!("{}: {rb_err}", path.display()));
+                }
             }
-            Err(err)
+            if rollback_errs.is_empty() {
+                Err(err)
+            } else {
+                Err(EcashError::Storage(format!(
+                    "{err} (additionally, rollback failed: {})",
+                    rollback_errs.join("; ")
+                )))
+            }
         }
     }
 }
@@ -2258,4 +2575,420 @@ pub fn parse_mint_urls(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple_cash_core::{CompactNote, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1};
+
+    fn test_token_with_gateway(fed_id: Hash32, gateway_url: &str) -> String {
+        let tok = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: gateway_url.to_string(),
+            memo: "test".to_string(),
+            notes: vec![CompactNote {
+                tree_id: 0,
+                leaf_index: 0,
+                amount: 10_000,
+                secret: [0x42; 32],
+                lock_desc: None,
+            }],
+        };
+        tok.encode_string().unwrap()
+    }
+
+    fn temp_wallet_path(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_ecash_session_{label}_{}_{}",
+            std::process::id(),
+            random_id("t")
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("wallet.json");
+        (dir, wallet_path)
+    }
+
+    #[test]
+    fn extract_host_and_gateway_validation_handle_multibyte_utf8_without_panicking() {
+        // Multibyte UTF-8 characters crossing byte offsets 7, 8, and 16.
+        let cases = [
+            "aaaaaaébcdefghijklm",         // 2-byte 'é' spans 6..8 (crosses 7)
+            "aaaaaaaébcdefghijklm",        // 2-byte 'é' spans 7..9 (crosses 8)
+            "aaaaaaaaaaaaaaaébcdef",       // 2-byte 'é' spans 15..17 (crosses 16)
+            "日本語テスト文字列データ",    // 3-byte chars crossing 7, 8, 16
+            "🚀🚀🚀🚀🚀",                  // 4-byte emoji
+            "a🚀🚀🚀🚀🚀",                 // 4-byte emoji crossing 7, 8, 16
+            "https://日本語.example/path", // valid scheme + non-ASCII host
+            "http://é.example:8080",       // non-ASCII host under http
+        ];
+        for raw in cases {
+            let _ = extract_host(raw);
+            assert!(
+                validate_single_gateway_url(raw).is_err(),
+                "expected invalid gateway URL for '{raw}'"
+            );
+            assert!(
+                validate_untrusted_token_gateway_url(raw).is_err(),
+                "expected untrusted gateway URL rejection for '{raw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_single_gateway_url_allows_local_http_but_rejects_userinfo() {
+        assert_eq!(
+            validate_single_gateway_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_single_gateway_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            validate_single_gateway_url("https://mint.scruple.money/").unwrap(),
+            "https://mint.scruple.money"
+        );
+
+        for bad in [
+            "http://user@127.0.0.1:8080",
+            "https://user:pass@mint.scruple.money",
+            "https://mint.scruple.money@127.0.0.1",
+            "https://@mint.scruple.money",
+            "https://mint.scruple.money\\@127.0.0.1",
+            "ftp://mint.scruple.money",
+            "https://",
+            "https://mint.scruple.money:0",
+            "https://mint.scruple.money:99999",
+            "https://[::1",
+        ] {
+            assert!(
+                validate_single_gateway_url(bad).is_err(),
+                "expected validate_single_gateway_url to reject '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_untrusted_token_gateway_url_blocks_ssrf_targets_and_allows_public_https() {
+        let rejected = [
+            // Plain HTTP
+            "http://mint.scruple.money",
+            "http://93.184.216.34",
+            "http://127.0.0.1:8080",
+            // Userinfo in authority
+            "https://user@mint.scruple.money",
+            "https://user:pass@mint.scruple.money",
+            "https://mint.scruple.money@127.0.0.1",
+            "https://@mint.scruple.money",
+            // Local / internal hostnames (including uppercase & trailing dot)
+            "https://localhost",
+            "https://LOCALHOST:8443",
+            "https://localhost.",
+            "https://sub.localhost",
+            "https://mint.local",
+            "https://mint.local.",
+            "https://metadata.google.internal",
+            "https://mint.internal.",
+            // Loopback IPv4 (127.0.0.0/8)
+            "https://127.0.0.1",
+            "https://127.0.0.1:8443",
+            "https://127.255.255.254",
+            // Link-local / cloud metadata (169.254.0.0/16)
+            "https://169.254.169.254",
+            "https://169.254.0.1",
+            // RFC1918 private (10/8, 172.16/12, 192.168/16)
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://172.31.255.254",
+            "https://192.168.1.1",
+            // CGNAT (100.64.0.0/10)
+            "https://100.64.0.1",
+            "https://100.127.255.254",
+            // Unspecified (0.0.0.0/8, ::)
+            "https://0.0.0.0",
+            "https://0.1.2.3",
+            "https://[::]",
+            // IPv6 loopback, link-local, ULA, IPv4-mapped
+            "https://[::1]",
+            "https://[::1]:8443",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:7f00:1]",
+            "https://[::ffff:93.184.216.34]",
+            "https://[fe80::1]",
+            "https://[fe80::1%25eth0]",
+            "https://[febf::1]",
+            "https://[fc00::1]",
+            "https://[fd12:3456::1]",
+            // Single-label / non-canonical numeric IPv4 obfuscations
+            "https://metadata",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://127.1",
+            "https://0177.0.0.1",
+            "https://0x7f.0.0.1",
+            // Backslash authority confusion
+            "https://mint.scruple.money\\@127.0.0.1",
+        ];
+        for url in rejected {
+            assert!(
+                validate_untrusted_token_gateway_url(url).is_err(),
+                "expected token auto-join URL '{url}' to be rejected"
+            );
+        }
+
+        let allowed = [
+            ("https://mint.scruple.money", "https://mint.scruple.money"),
+            (
+                "https://testmint.scruple.money:8443/",
+                "https://testmint.scruple.money:8443",
+            ),
+            ("HTTPS://Mint.Scruple.Money/", "HTTPS://Mint.Scruple.Money"),
+            ("https://93.184.216.34", "https://93.184.216.34"),
+            (
+                "https://[2606:2800:220:1:248:1893:25c8:1946]:443",
+                "https://[2606:2800:220:1:248:1893:25c8:1946]:443",
+            ),
+        ];
+        for (input, expected) in allowed {
+            assert_eq!(
+                validate_untrusted_token_gateway_url(input)
+                    .unwrap_or_else(|e| panic!("expected '{input}' to be allowed, got: {e}")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn receive_auto_join_rejects_ssrf_urls_before_any_network_call() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tmp_dir, wallet_path) = temp_wallet_path("ssrf_guard");
+        let (l1_wallet, _phrase) = L1Wallet::create_new();
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+
+        let local_http = format!("http://{addr}");
+        let local_https = format!("https://{addr}");
+        let bad_urls = [
+            local_http.as_str(),
+            local_https.as_str(),
+            "http://mint.scruple.money",
+            "https://user@mint.scruple.money",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[fe80::1]",
+        ];
+
+        for url in bad_urls {
+            let tok = test_token_with_gateway([0x77; 32], url);
+            let err = session
+                .receive(&tok, true)
+                .expect_err(&format!("receive(auto_join=true) must reject '{url}'"));
+            assert!(
+                matches!(err, EcashError::InvalidToken(_)),
+                "expected InvalidToken for '{url}', got {err:?}"
+            );
+        }
+
+        // Verify zero connections ever reached the local listener.
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "receive(auto_join=true) must not open any TCP connection to blocked URLs"
+        );
+        assert!(session.snapshot().federations.is_empty());
+
+        drop(session);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn auto_join_token_gateway_checks_fed_id_network_and_rolls_back_bait_and_switch() {
+        use scruple_cash_core::{
+            compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+            FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork, TreesInfo,
+            SUITE_PQ_STARK_BLAKE3,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let (tmp_dir, wallet_path) = temp_wallet_path("autojoin_internal");
+        let (l1_wallet, _phrase) = L1Wallet::create_new();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gateway_url = format!("http://{addr}");
+
+        let make_info = |seed: u8| {
+            let (cold_pk, _) = crate::crypto::generate_keypair_from_seed([seed; 32]);
+            let (hot_pk, _) = crate::crypto::generate_keypair_from_seed([seed.wrapping_add(1); 32]);
+            let g = GuardianDescriptor {
+                guardian_id: 0,
+                name: "g0".into(),
+                url: gateway_url.clone(),
+                mldsa65_pk: vec![seed; 1952],
+                cold_master_pk: cold_pk,
+                hot_master_pk: hot_pk,
+            };
+            let fed_id =
+                compute_federation_id(1, 1, SUITE_PQ_STARK_BLAKE3, std::slice::from_ref(&g))
+                    .unwrap();
+            FederationInfo {
+                federation_id: fed_id,
+                network: CoreNetwork::Testnet,
+                suite_id: SUITE_PQ_STARK_BLAKE3,
+                status: FederationStatus::Active,
+                migration_target_fed_id: None,
+                migration_deadline_unix: None,
+                custody: CustodyConfig {
+                    mode: CustodyMode::SingleNodeDev,
+                    threshold: 1,
+                    guardians_total: 1,
+                    guardians: vec![g],
+                    cold_vault_addrs: vec![],
+                    hot_pool_addrs: vec![],
+                    hot_pool_cap_grains: 0,
+                    hot_hourly_rate_limit_grains: 0,
+                    hot_daily_rate_limit_grains: 0,
+                    hot_refill_threshold_grains: 0,
+                },
+                trees: TreesInfo {
+                    active_tree_id: 0,
+                    retired_trees: vec![],
+                },
+                fees: FeePolicy {
+                    swap_fee_grains: 1,
+                    min_melt_fee_reserve_grains: 5_000,
+                },
+                limits: MintLimits {
+                    min_mint_grains: 5_000,
+                    max_mint_grains: 100_000_000_000,
+                    min_melt_grains: 5_000,
+                    max_melt_grains: 50_000_000_000,
+                    max_stark_proof_bytes: 65_536,
+                    max_total_deposits_grains: None,
+                },
+                l1_policy: L1Policy {
+                    standard_confirmations: 1,
+                    fast_confirmations: None,
+                    fast_mint_max_grains: 0,
+                    melt_batch_interval_secs: 120,
+                    melt_timeout_secs: 86_400,
+                    late_deposit_monitor_secs: 2_592_000,
+                },
+                epoch_id: 1,
+                epoch_timestamp: 1_750_000_000,
+                bft_epoch_seq: None,
+            }
+        };
+
+        let info_a = make_info(0x11);
+        let info_b = make_info(0x22);
+        let body_a = serde_json::to_string(&info_a).unwrap();
+        let body_b = serde_json::to_string(&info_b).unwrap();
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = done.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = thread::spawn(move || {
+            // Req 0: fed_id mismatch probe (GET /v1/info -> info_a)
+            // Req 1: devnet network mismatch probe (GET /v1/info -> info_a)
+            // Req 2: bait-and-switch probe (GET /v1/info -> info_a)
+            // Req 3+: bait-and-switch join (GET /v1/info -> info_b; other endpoints -> 500)
+            let mut idx = 0usize;
+            while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.contains("GET /v1/info") {
+                            let body = if idx >= 3 { &body_b } else { &body_a };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            let err = r#"{"code":500,"detail":"switched"}"#;
+                            format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                err.len(),
+                                err
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                        idx += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        let wrong_fed = [0x99; 32];
+        assert!(matches!(
+            session.auto_join_token_gateway(
+                &gateway_url,
+                &hex::encode(wrong_fed),
+                wrong_fed,
+                false
+            ),
+            Err(EcashError::InvalidToken(_))
+        ));
+        drop(session);
+
+        let mut dev_session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Devnet, None).unwrap();
+        assert!(matches!(
+            dev_session.auto_join_token_gateway(
+                &gateway_url,
+                &hex::encode(info_a.federation_id),
+                info_a.federation_id,
+                false,
+            ),
+            Err(EcashError::InvalidArgument(_))
+        ));
+        drop(dev_session);
+
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        let err = session
+            .auto_join_token_gateway(
+                &gateway_url,
+                &hex::encode(info_a.federation_id),
+                info_a.federation_id,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "bait-and-switch join must fail and roll back cleanly"
+        );
+        assert!(session.snapshot().federations.is_empty());
+        assert!(session.snapshot().selected_fed_id.is_none());
+
+        drop(session);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }
