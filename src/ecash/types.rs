@@ -1,0 +1,382 @@
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub use scruple_cash_core::{
+    CustodyMode, FederationStatus, MeltSpeed, MeltState, MintQuoteState, DEFAULT_RESTORE_GAP_LIMIT,
+    MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+};
+pub use scruple_cash_wallet::DEFAULT_SOFT_BALANCE_CAP_GRAINS;
+
+use crate::params::Network;
+
+/// Kind of chronological eCash activity entry stored in `activity.json` (metadata-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EcashActivityKind {
+    Sent,
+    Received,
+    Deposit,
+    Withdraw,
+    Reclaimed,
+}
+
+/// Unified chronological eCash activity entry stored in `activity.json` (zero secrets/tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcashActivityRecord {
+    pub id: String,
+    pub kind: EcashActivityKind,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_id: Option<String>,
+    pub timestamp_unix: u64,
+}
+
+/// Lifecycle state of a sent outgoing bearer token tracked in `outgoing.enc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutgoingTokenStatus {
+    Unclaimed,
+    Claimed,
+    Reclaimed,
+}
+
+/// Persisted outgoing bearer token so users can re-copy or 1-click reclaim sent tokens
+/// until the recipient claims them. Zeroized on drop and redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct OutgoingTokenRecord {
+    #[zeroize(skip)]
+    pub id: String,
+    #[zeroize(skip)]
+    pub fed_id: String,
+    #[zeroize(skip)]
+    pub amount_grains: u64,
+    #[zeroize(skip)]
+    pub fee_grains: u64,
+    #[zeroize(skip)]
+    pub memo: String,
+    /// Sensitive `scashA...` bearer token string (zeroized on drop, redacted in `Debug`).
+    pub token: String,
+    #[zeroize(skip)]
+    pub tree_id: u32,
+    #[zeroize(skip)]
+    pub leaf_indices: Vec<u32>,
+    /// Lowercase hex 32-byte nullifiers of the bearer note(s), used to detect recipient claims via `/v1/checkstate`.
+    #[zeroize(skip)]
+    pub nullifiers_hex: Vec<String>,
+    #[zeroize(skip)]
+    pub created_unix: u64,
+    #[zeroize(skip)]
+    pub status: OutgoingTokenStatus,
+}
+
+impl std::fmt::Debug for OutgoingTokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingTokenRecord")
+            .field("id", &self.id)
+            .field("fed_id", &self.fed_id)
+            .field("amount_grains", &self.amount_grains)
+            .field("fee_grains", &self.fee_grains)
+            .field("memo", &self.memo)
+            .field("token", &"[REDACTED]")
+            .field("tree_id", &self.tree_id)
+            .field("leaf_indices", &self.leaf_indices)
+            .field("nullifiers_hex", &self.nullifiers_hex)
+            .field("created_unix", &self.created_unix)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// Sidecar preferences persisted in `meta.json` (zero secrets).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcashMeta {
+    #[serde(default)]
+    pub default_mint_dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_fed_id: Option<String>,
+}
+
+/// Summary view of a joined federation mint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationSummary {
+    pub federation_id: String,
+    pub display_name: String,
+    pub network: String,
+    pub status: FederationStatus,
+    pub migration_target_fed_id: Option<String>,
+    pub migration_deadline_unix: Option<u64>,
+    pub custody_mode: CustodyMode,
+    pub threshold: u8,
+    pub guardians_total: u8,
+    pub guardian_urls: Vec<String>,
+    pub guardian_names: Vec<String>,
+    pub active_tree_id: u32,
+    pub retired_tree_count: usize,
+    pub earliest_retired_sunset_unix: Option<u64>,
+    pub retired_note_count: usize,
+    pub retired_grains: u64,
+    pub swap_fee_grains: u64,
+    pub min_melt_fee_reserve_grains: u64,
+    pub min_mint_grains: u64,
+    pub max_mint_grains: u64,
+    pub min_melt_grains: u64,
+    pub max_melt_grains: u64,
+    pub standard_confirmations: u64,
+    pub melt_batch_interval_secs: u64,
+    pub epoch_id: u64,
+    pub epoch_timestamp: u64,
+    pub available_grains: u64,
+    pub pending_melt_grains: u64,
+    pub pending_change_grains: u64,
+    pub pending_withdrawal_grains: u64,
+    pub unspent_note_count: usize,
+    pub soft_balance_cap_grains: u64,
+    pub is_default: bool,
+    pub needs_consolidation: bool,
+}
+
+/// Summary view of a tracked eCash note (zero secret material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSummary {
+    pub id: String,
+    pub fed_id: String,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount_grains: u64,
+    pub state: String,
+    pub pending_melt_quote_id: Option<String>,
+    pub is_bearer: bool,
+    pub is_retired_tree: bool,
+}
+
+/// View of a tracked L1 -> eCash deposit quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDepositView {
+    pub fed_id: String,
+    pub quote_id: String,
+    pub address: String,
+    pub amount_grains: u64,
+    pub credited_grains: u64,
+    pub confirmations: u64,
+    pub required_confirmations: u64,
+    pub state: MintQuoteState,
+    pub expiry_unix: u64,
+    pub monitor_until_unix: u64,
+    pub l1_txid: Option<String>,
+    pub additional_quote_ids: Vec<String>,
+}
+
+/// View of a tracked eCash -> L1 withdrawal (melt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWithdrawalView {
+    pub fed_id: String,
+    pub quote_id: String,
+    pub request_id: String,
+    pub target_address: String,
+    pub amount_grains: u64,
+    pub fee_reserve_grains: u64,
+    pub pending_change_grains: u64,
+    pub state: MeltState,
+    pub l1_txid: Option<String>,
+    pub confirmations: u64,
+    pub required_confirmations: u64,
+}
+
+/// Full point-in-time snapshot of an `EcashSession` for CLI display and GUI rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashSnapshot {
+    pub network: Network,
+    pub sqisign_pubkey_hex: String,
+    pub default_soft_balance_cap_grains: u64,
+    pub total_available_grains: u64,
+    pub total_pending_change_grains: u64,
+    pub total_pending_deposit_grains: u64,
+    pub total_pending_withdrawal_grains: u64,
+    pub total_pending_melt_grains: u64,
+    pub selected_fed_id: Option<String>,
+    pub default_mint_dismissed: bool,
+    pub federations: Vec<FederationSummary>,
+    pub notes: Vec<NoteSummary>,
+    pub pending_deposits: Vec<PendingDepositView>,
+    pub pending_withdrawals: Vec<PendingWithdrawalView>,
+    pub outgoing_tokens: Vec<OutgoingTokenRecord>,
+    pub activity: Vec<EcashActivityRecord>,
+}
+
+/// Result of joining a federation mint (with optional deterministic balance restore).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinResult {
+    pub federation: FederationSummary,
+    pub restore: Option<RestoreResult>,
+}
+
+/// Summary returned when removing/leaving a federation mint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaveSummary {
+    pub fed_id: String,
+    pub removed_available_grains: u64,
+    pub removed_notes: usize,
+    pub removed_pending_deposits: usize,
+    pub removed_pending_withdrawals: usize,
+    pub removed_outgoing_tokens: usize,
+    pub dismissed_default_mint: bool,
+}
+
+/// Summary of syncing a single federation (metadata, note states, quotes, melts, outgoing tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSummary {
+    pub fed_id: String,
+    pub updated_notes: usize,
+    pub polled_deposits: usize,
+    pub polled_withdrawals: usize,
+    pub outgoing_claimed_count: usize,
+    pub newly_confirmed_withdrawals: usize,
+}
+
+/// Result of claiming a `PAID` deposit quote into an eCash note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimResult {
+    pub fed_id: String,
+    pub quote_id: String,
+    pub amount_grains: u64,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+}
+
+/// Result of creating an outgoing `scashA...` bearer token. Zeroizes token secret on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SendTokenResult {
+    #[zeroize(skip)]
+    pub outgoing_id: String,
+    #[zeroize(skip)]
+    pub fed_id: String,
+    /// Sensitive `scashA...` bearer token string (zeroized on drop, redacted in `Debug`).
+    pub token: String,
+    #[zeroize(skip)]
+    pub amount_grains: u64,
+    #[zeroize(skip)]
+    pub fee_grains: u64,
+    #[zeroize(skip)]
+    pub change_grains: u64,
+    #[zeroize(skip)]
+    pub memo: String,
+    #[zeroize(skip)]
+    pub consolidated_swaps: usize,
+}
+
+impl std::fmt::Debug for SendTokenResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendTokenResult")
+            .field("outgoing_id", &self.outgoing_id)
+            .field("fed_id", &self.fed_id)
+            .field("token", &"[REDACTED]")
+            .field("amount_grains", &self.amount_grains)
+            .field("fee_grains", &self.fee_grains)
+            .field("change_grains", &self.change_grains)
+            .field("memo", &self.memo)
+            .field("consolidated_swaps", &self.consolidated_swaps)
+            .finish()
+    }
+}
+
+/// Offline zero-network preview decoded from a `scashA...` token (or URI-prefixed variant).
+/// Zeroizes `normalized_token` on drop and redacts it in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct TokenPreview {
+    #[zeroize(skip)]
+    pub version: u8,
+    #[zeroize(skip)]
+    pub suite_id: u8,
+    #[zeroize(skip)]
+    pub fed_id: String,
+    #[zeroize(skip)]
+    pub gateway_url: String,
+    #[zeroize(skip)]
+    pub memo: String,
+    #[zeroize(skip)]
+    pub note_count: usize,
+    #[zeroize(skip)]
+    pub total_amount_grains: u64,
+    #[zeroize(skip)]
+    pub has_lock_descriptor: bool,
+    /// Sensitive normalized `scashA...` bearer token string (zeroized on drop, redacted in `Debug`).
+    pub normalized_token: String,
+}
+
+impl std::fmt::Debug for TokenPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenPreview")
+            .field("version", &self.version)
+            .field("suite_id", &self.suite_id)
+            .field("fed_id", &self.fed_id)
+            .field("gateway_url", &self.gateway_url)
+            .field("memo", &self.memo)
+            .field("note_count", &self.note_count)
+            .field("total_amount_grains", &self.total_amount_grains)
+            .field("has_lock_descriptor", &self.has_lock_descriptor)
+            .field("normalized_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Result of receiving/claiming (or reclaiming) a bearer token via mandatory swap-on-receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiveTokenResult {
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub gross_amount_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub auto_joined: bool,
+}
+
+/// Result of migrating unspent notes from retired trees into the active tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateResult {
+    pub fed_id: String,
+    pub migrated_count: usize,
+}
+
+/// Result of deterministically restoring seed-derived notes from a federation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub fed_id: String,
+    pub trees_scanned: Vec<u32>,
+    pub total_hints_found: usize,
+    pub unspent_notes_restored: usize,
+    pub restored_balance_grains: u64,
+}
+
+/// Detailed calculation of maximum sendable or withdrawable grains on a federation,
+/// accounting for fees, limits, and the 4-input single-tree STARK limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaxAmountQuote {
+    /// Maximum amount spendable in a single transaction right now (<= 4 inputs in one tree).
+    pub max_grains: u64,
+    /// Fee (swap fee or melt fee reserve) deducted for this operation.
+    pub fee_grains: u64,
+    /// `true` if fragmenting across >4 notes or multiple trees prevents sweeping full balance in 1 tx.
+    pub needs_consolidation: bool,
+    /// Estimated maximum amount spendable after consolidating/migrating fragmented notes.
+    pub max_after_consolidation_grains: u64,
+    /// Estimated number of consolidation/migration rounds required to reach `max_after_consolidation_grains`.
+    pub estimated_consolidation_swaps: usize,
+}
+
+/// Summary of recovering interrupted write-ahead operations (sends, mints, receives, melts).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub recovered_sends: usize,
+    pub recovered_mints: usize,
+    pub recovered_receives: usize,
+    pub recovered_melts: usize,
+    pub errors: Vec<String>,
+}

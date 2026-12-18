@@ -2024,14 +2024,15 @@ pub fn run_pool_miner_with_telemetry(
                         let snap = tel_s.snapshot();
                         if !tel_s.initializing_dataset.load(Ordering::Relaxed) {
                             eprintln!(
-                                "[pool-miner] conn={} h={} hashrate={} H/s accepted={} rejected={} blocks={} pending={} gr",
+                                "[pool-miner] conn={} h={} hashrate={} H/s accepted={} rejected={} blocks={} pending={} gr best_diff={}",
                                 snap.connected,
                                 snap.height,
                                 hps,
                                 snap.accepted_shares,
                                 snap.rejected_shares,
                                 snap.blocks_found,
-                                snap.pending_grains
+                                snap.pending_grains,
+                                snap.best_difficulty
                             );
                         }
                     }

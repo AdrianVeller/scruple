@@ -1153,27 +1153,64 @@ impl ScrupleApp {
                             *error = Some("Passphrase cannot be empty.".into());
                         } else if passphrase != confirm {
                             *error = Some("Passphrases do not match.".into());
+                        } else if !self
+                            .ecash
+                            .stop_worker_for_rekey(std::time::Duration::from_millis(400))
+                        {
+                            *error = Some(
+                                "Spending (eCash) is busy with a network or proof operation; wait a moment and try encrypting again."
+                                    .into(),
+                            );
                         } else {
                             let pass_z = Zeroizing::new(passphrase.clone());
                             let res = {
                                 let mut guard = self.active_wallet.lock().unwrap();
                                 match guard.as_mut() {
-                                    Some(aw) => aw
-                                        .wallet
-                                        .save_encrypted(&aw.path, &pass_z)
-                                        .map(|()| {
+                                    Some(aw) => {
+                                        let old_pass = aw.passphrase.clone();
+                                        let old_pass_str = old_pass.as_deref().map(String::as_str);
+                                        // Two-phase atomic L1 + eCash encryption:
+                                        // 1. Rekey all eCash sidecar directories first (if locked/broken, L1 stays untouched).
+                                        // 2. Encrypt L1 wallet; on failure, roll eCash back to `old_pass`.
+                                        if let Err(e) = scruple::ecash::rekey_ecash_passphrase(
+                                            &aw.path,
+                                            &aw.wallet,
+                                            old_pass_str,
+                                            Some(pass_z.as_str()),
+                                        ) {
+                                            Err(format!(
+                                                "Failed to encrypt Spending (eCash) storage (L1 wallet unchanged): {e}"
+                                            ))
+                                        } else if let Err(e) =
+                                            aw.wallet.save_encrypted(&aw.path, &pass_z)
+                                        {
+                                            match scruple::ecash::rekey_ecash_passphrase(
+                                                &aw.path,
+                                                &aw.wallet,
+                                                Some(pass_z.as_str()),
+                                                old_pass_str,
+                                            ) {
+                                                Ok(_) => Err(e.to_string()),
+                                                Err(rb_err) => Err(format!(
+                                                    "{e} (additionally, failed to roll back Spending (eCash) encryption: {rb_err})"
+                                                )),
+                                            }
+                                        } else {
                                             aw.encrypted = true;
                                             aw.passphrase = Some(pass_z);
-                                        })
-                                        .map_err(|e| e.to_string()),
+                                            Ok(())
+                                        }
+                                    }
                                     None => Err("Open a wallet first.".into()),
                                 }
                             };
+                            // Always reopen eCash session using the active wallet's current passphrase.
+                            self.reopen_ecash_for_active_wallet(None);
                             match res {
                                 Ok(()) => {
                                     self.refresh_wallet_list();
                                     self.set_ok(
-                                        "Wallet encrypted with Argon2id + ChaCha20-Poly1305.",
+                                        "Wallet & Spending (eCash) encrypted with Argon2id + ChaCha20-Poly1305.",
                                     );
                                     close = true;
                                 }
@@ -1433,7 +1470,7 @@ impl ScrupleApp {
 
             Dialog::Qr { address } => {
                 let mut open_url: Option<String> = None;
-                let addr_url = explorer::address_url(address);
+                let addr_url = explorer::address_url(self.network, address);
                 let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
                 ui.vertical_centered(|ui| {
                     qr_card(ui, p, address, 230.0);
@@ -1589,7 +1626,7 @@ impl ScrupleApp {
                     HistoryKind::Sent => p.danger,
                     HistoryKind::SelfTransfer => p.info,
                 };
-                let tx_explorer_url = explorer::tx_url(&entry.txid_hex);
+                let tx_explorer_url = explorer::tx_url(self.network, &entry.txid_hex);
                 let tx_tip =
                     explorer::explorer_tooltip("transaction", &tx_explorer_url, self.network);
                 egui::ScrollArea::vertical()
@@ -1694,7 +1731,8 @@ impl ScrupleApp {
                                     ui.label(RichText::new("Block").color(p.text_muted));
                                     match entry.height {
                                         Some(h) => {
-                                            let blk_url = explorer::block_height_url(h);
+                                            let blk_url =
+                                                explorer::block_height_url(self.network, h);
                                             let blk_tip = explorer::explorer_tooltip(
                                                 &format!("block #{h}"),
                                                 &blk_url,
@@ -1741,7 +1779,8 @@ impl ScrupleApp {
                         if !entry.wallet_inputs.is_empty() {
                             section_heading(ui, p, "Your Inputs");
                             for inp in &entry.wallet_inputs {
-                                let blk_url = explorer::block_height_url(inp.outpoint.height);
+                                let blk_url =
+                                    explorer::block_height_url(self.network, inp.outpoint.height);
                                 let blk_tip = explorer::explorer_tooltip(
                                     &format!("block #{}", inp.outpoint.height),
                                     &blk_url,
@@ -1779,7 +1818,7 @@ impl ScrupleApp {
                                     .get(&o.out_index)
                                     .cloned()
                                     .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
-                                let addr_url = explorer::address_url(&addr);
+                                let addr_url = explorer::address_url(self.network, &addr);
                                 let addr_tip =
                                     explorer::explorer_tooltip("address", &addr_url, self.network);
                                 ui.horizontal(|ui| {
@@ -1819,7 +1858,7 @@ impl ScrupleApp {
                                     .get(&o.out_index)
                                     .cloned()
                                     .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
-                                let addr_url = explorer::address_url(&addr);
+                                let addr_url = explorer::address_url(self.network, &addr);
                                 let addr_tip =
                                     explorer::explorer_tooltip("address", &addr_url, self.network);
                                 ui.horizontal(|ui| {

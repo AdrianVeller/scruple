@@ -40,6 +40,12 @@ pub enum Icon {
     Key,
     ExternalLink,
     Pool,
+    Bolt,
+    Bank,
+    ArrowLeftRight,
+    ChevronRight,
+    ChevronDown,
+    HelpCircle,
 }
 
 /// Paint a crisp 1.5px-stroke vector icon centered inside `rect`.
@@ -328,6 +334,67 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for node in [n1, n2, n3] {
                 painter.circle_filled(node, (s * 0.09).max(1.6), color);
             }
+        }
+        Icon::Bolt => {
+            // Crisp lightning bolt for instant Spending (eCash)
+            let pts = vec![
+                p(0.56, 0.14),
+                p(0.24, 0.54),
+                p(0.50, 0.54),
+                p(0.44, 0.86),
+                p(0.76, 0.46),
+                p(0.50, 0.46),
+                p(0.56, 0.14),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        Icon::Bank => {
+            // Classical pediment + 3 pillars + base for Federated Mints
+            let roof = vec![p(0.14, 0.34), p(0.50, 0.14), p(0.86, 0.34), p(0.14, 0.34)];
+            painter.add(egui::Shape::line(roof, stroke));
+            painter.line_segment([p(0.28, 0.36), p(0.28, 0.72)], stroke);
+            painter.line_segment([p(0.50, 0.36), p(0.50, 0.72)], stroke);
+            painter.line_segment([p(0.72, 0.36), p(0.72, 0.72)], stroke);
+            painter.line_segment([p(0.16, 0.74), p(0.84, 0.74)], stroke);
+            painter.line_segment([p(0.12, 0.84), p(0.88, 0.84)], stroke);
+        }
+        Icon::ArrowLeftRight => {
+            // Bidirectional Saving <-> Spending transfer arrows
+            painter.line_segment([p(0.20, 0.34), p(0.80, 0.34)], stroke);
+            painter.line_segment([p(0.64, 0.18), p(0.80, 0.34)], stroke);
+            painter.line_segment([p(0.64, 0.50), p(0.80, 0.34)], stroke);
+            painter.line_segment([p(0.80, 0.66), p(0.20, 0.66)], stroke);
+            painter.line_segment([p(0.36, 0.50), p(0.20, 0.66)], stroke);
+            painter.line_segment([p(0.36, 0.82), p(0.20, 0.66)], stroke);
+        }
+        Icon::ChevronRight => {
+            let pts = vec![p(0.38, 0.22), p(0.66, 0.50), p(0.38, 0.78)];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        Icon::ChevronDown => {
+            let pts = vec![p(0.22, 0.38), p(0.50, 0.66), p(0.78, 0.38)];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        Icon::HelpCircle => {
+            // Subtle Lucide-style circular question mark
+            let help_stroke = Stroke::new((s * 0.078).clamp(1.0, 1.6), color);
+            painter.circle_stroke(c, s * 0.42, help_stroke);
+            let arc_c = p(0.50, 0.39);
+            let arc_r = s * 0.125;
+            let n = 12;
+            let start = PI * 1.08;
+            let end = PI * 2.08;
+            let mut pts: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let a = start + (i as f32 / n as f32) * (end - start);
+                    Pos2::new(arc_c.x + a.cos() * arc_r, arc_c.y + a.sin() * arc_r)
+                })
+                .collect();
+            pts.push(p(0.57, 0.49));
+            pts.push(p(0.50, 0.53));
+            pts.push(p(0.50, 0.56));
+            painter.add(egui::Shape::line(pts, help_stroke));
+            painter.circle_filled(p(0.50, 0.725), (s * 0.055).clamp(1.0, 1.6), color);
         }
     }
 }

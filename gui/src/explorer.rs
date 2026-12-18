@@ -1,5 +1,5 @@
 //! Block explorer URL builders and safe cross-platform browser launcher for
-//! `https://explorer.scruple.money`.
+//! `https://explorer.scruple.money` (and `/testnet` on Testnet).
 
 use std::process::{Command, Stdio};
 
@@ -7,27 +7,57 @@ use scruple::params::Network;
 
 pub const EXPLORER_BASE_URL: &str = "https://explorer.scruple.money";
 
-pub fn tx_url(txid_hex: &str) -> String {
-    format!("{EXPLORER_BASE_URL}/tx/{}", txid_hex.trim())
+/// Network-aware base URL for the Scruple block explorer (no trailing slash).
+///
+/// - `Network::Mainnet` -> `https://explorer.scruple.money`
+/// - `Network::Testnet` -> `https://explorer.scruple.money/testnet`
+/// - `Network::Devnet`  -> `https://explorer.scruple.money` (devnet is local-only;
+///   preserves the existing mainnet fallback with an explicit tooltip note)
+pub fn explorer_base_url(network: Network) -> &'static str {
+    match network {
+        Network::Testnet => "https://explorer.scruple.money/testnet",
+        Network::Mainnet | Network::Devnet => EXPLORER_BASE_URL,
+    }
 }
 
-pub fn address_url(address: &str) -> String {
-    format!("{EXPLORER_BASE_URL}/address/{}", address.trim())
+/// Build a full network-aware explorer URL for `path`.
+///
+/// Leading `/` characters are stripped from `path` so double slashes are never
+/// produced. An empty (or slash/whitespace-only) `path` returns the network's
+/// explorer root URL.
+pub fn explorer_url(network: Network, path: &str) -> String {
+    let base = explorer_base_url(network);
+    let clean = path.trim().trim_start_matches('/');
+    if clean.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{clean}")
+    }
 }
 
-pub fn block_height_url(height: u64) -> String {
-    format!("{EXPLORER_BASE_URL}/block/{height}")
+pub fn tx_url(network: Network, txid_hex: &str) -> String {
+    explorer_url(network, &format!("tx/{}", txid_hex.trim()))
 }
 
-pub fn block_hash_url(hash_hex: &str) -> String {
-    format!("{EXPLORER_BASE_URL}/block/{}", hash_hex.trim())
+pub fn address_url(network: Network, address: &str) -> String {
+    explorer_url(network, &format!("address/{}", address.trim()))
+}
+
+pub fn block_height_url(network: Network, height: u64) -> String {
+    explorer_url(network, &format!("block/{height}"))
+}
+
+pub fn block_hash_url(network: Network, hash_hex: &str) -> String {
+    explorer_url(network, &format!("block/{}", hash_hex.trim()))
 }
 
 pub fn explorer_tooltip(kind: &str, url: &str, network: Network) -> String {
-    if network == Network::Mainnet {
-        format!("View {kind} on explorer.scruple.money\n{url}")
-    } else {
-        format!("View {kind} on explorer.scruple.money (mainnet explorer)\n{url}")
+    match network {
+        Network::Mainnet => format!("View {kind} on explorer.scruple.money\n{url}"),
+        Network::Testnet => format!("View {kind} on explorer.scruple.money/testnet\n{url}"),
+        Network::Devnet => {
+            format!("View {kind} on explorer.scruple.money (mainnet explorer)\n{url}")
+        }
     }
 }
 
@@ -87,37 +117,148 @@ pub fn open_explorer_url(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const SAMPLE_TXID: &str = "969532205c206fff13dbb815aae3e05aa9654aaa15e01cfc34f62ddcb74d9a77";
+    const SAMPLE_MAINNET_ADDR: &str =
+        "xsl1:b1c07281f9376149ca75b838bbb128f5db64bd13ec7a2aab89f88abaf0381f8a";
+    const SAMPLE_TESTNET_ADDR: &str =
+        "txsl1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2z0s6d";
+    const SAMPLE_BLOCK_HASH: &str =
+        "cbec6e97c9d8e8ca9b47d9e8a48dd5b46b6d159ceac1bdf3954bf7ee3cf02b5a";
+
     #[test]
-    fn explorer_urls_and_validation() {
-        let tx = tx_url("969532205c206fff13dbb815aae3e05aa9654aaa15e01cfc34f62ddcb74d9a77");
+    fn explorer_base_and_generic_paths() {
+        assert_eq!(
+            explorer_base_url(Network::Mainnet),
+            "https://explorer.scruple.money"
+        );
+        assert_eq!(
+            explorer_base_url(Network::Testnet),
+            "https://explorer.scruple.money/testnet"
+        );
+        assert_eq!(
+            explorer_base_url(Network::Devnet),
+            "https://explorer.scruple.money"
+        );
+
+        // Root paths (empty, whitespace, or slash-only) produce no trailing slash.
+        for empty_path in ["", "/", "///", "  /  "] {
+            let main_root = explorer_url(Network::Mainnet, empty_path);
+            assert_eq!(main_root, "https://explorer.scruple.money");
+            assert!(validate_explorer_url(&main_root).is_ok());
+
+            let test_root = explorer_url(Network::Testnet, empty_path);
+            assert_eq!(test_root, "https://explorer.scruple.money/testnet");
+            assert!(validate_explorer_url(&test_root).is_ok());
+        }
+
+        // Paths with and without leading slashes normalize identically without double slashes.
+        for path in ["tx/abc123", "/tx/abc123", "///tx/abc123", "  /tx/abc123  "] {
+            assert_eq!(
+                explorer_url(Network::Mainnet, path),
+                "https://explorer.scruple.money/tx/abc123"
+            );
+            assert_eq!(
+                explorer_url(Network::Testnet, path),
+                "https://explorer.scruple.money/testnet/tx/abc123"
+            );
+        }
+        assert_eq!(
+            explorer_url(Network::Mainnet, "/block/42"),
+            "https://explorer.scruple.money/block/42"
+        );
+        assert_eq!(
+            explorer_url(Network::Testnet, "/block/42"),
+            "https://explorer.scruple.money/testnet/block/42"
+        );
+        assert_eq!(
+            explorer_url(Network::Testnet, "/address/txsl1abc"),
+            "https://explorer.scruple.money/testnet/address/txsl1abc"
+        );
+    }
+
+    #[test]
+    fn explorer_urls_and_validation_mainnet() {
+        let tx = tx_url(Network::Mainnet, SAMPLE_TXID);
         assert_eq!(
             tx,
-            "https://explorer.scruple.money/tx/969532205c206fff13dbb815aae3e05aa9654aaa15e01cfc34f62ddcb74d9a77"
+            format!("https://explorer.scruple.money/tx/{SAMPLE_TXID}")
         );
         assert!(validate_explorer_url(&tx).is_ok());
 
-        let addr =
-            address_url("xsl1:b1c07281f9376149ca75b838bbb128f5db64bd13ec7a2aab89f88abaf0381f8a");
+        let addr = address_url(Network::Mainnet, SAMPLE_MAINNET_ADDR);
         assert_eq!(
             addr,
-            "https://explorer.scruple.money/address/xsl1:b1c07281f9376149ca75b838bbb128f5db64bd13ec7a2aab89f88abaf0381f8a"
+            format!("https://explorer.scruple.money/address/{SAMPLE_MAINNET_ADDR}")
         );
         assert!(validate_explorer_url(&addr).is_ok());
 
-        let blk_h = block_height_url(287);
+        let blk_h = block_height_url(Network::Mainnet, 287);
         assert_eq!(blk_h, "https://explorer.scruple.money/block/287");
         assert!(validate_explorer_url(&blk_h).is_ok());
 
-        let blk_hash =
-            block_hash_url("cbec6e97c9d8e8ca9b47d9e8a48dd5b46b6d159ceac1bdf3954bf7ee3cf02b5a");
+        let blk_hash = block_hash_url(Network::Mainnet, SAMPLE_BLOCK_HASH);
         assert_eq!(
             blk_hash,
-            "https://explorer.scruple.money/block/cbec6e97c9d8e8ca9b47d9e8a48dd5b46b6d159ceac1bdf3954bf7ee3cf02b5a"
+            format!("https://explorer.scruple.money/block/{SAMPLE_BLOCK_HASH}")
         );
         assert!(validate_explorer_url(&blk_hash).is_ok());
 
         assert!(validate_explorer_url("https://evil.example/tx/00").is_err());
         assert!(validate_explorer_url("https://explorer.scruple.money.evil.com/tx/00").is_err());
+        assert!(
+            validate_explorer_url("https://explorer.scruple.money.evil.com/testnet/tx/00").is_err()
+        );
         assert!(validate_explorer_url("https://explorer.scruple.money/tx/00;rm -rf /").is_err());
+        assert!(
+            validate_explorer_url("https://explorer.scruple.money/testnet/tx/00;rm -rf /").is_err()
+        );
+    }
+
+    #[test]
+    fn explorer_urls_and_validation_testnet() {
+        let tx = tx_url(Network::Testnet, SAMPLE_TXID);
+        assert_eq!(
+            tx,
+            format!("https://explorer.scruple.money/testnet/tx/{SAMPLE_TXID}")
+        );
+        assert!(validate_explorer_url(&tx).is_ok());
+
+        let addr = address_url(Network::Testnet, SAMPLE_TESTNET_ADDR);
+        assert_eq!(
+            addr,
+            format!("https://explorer.scruple.money/testnet/address/{SAMPLE_TESTNET_ADDR}")
+        );
+        assert!(validate_explorer_url(&addr).is_ok());
+
+        let blk_h = block_height_url(Network::Testnet, 287);
+        assert_eq!(blk_h, "https://explorer.scruple.money/testnet/block/287");
+        assert!(validate_explorer_url(&blk_h).is_ok());
+
+        let blk_hash = block_hash_url(Network::Testnet, SAMPLE_BLOCK_HASH);
+        assert_eq!(
+            blk_hash,
+            format!("https://explorer.scruple.money/testnet/block/{SAMPLE_BLOCK_HASH}")
+        );
+        assert!(validate_explorer_url(&blk_hash).is_ok());
+    }
+
+    #[test]
+    fn explorer_tooltips_match_network() {
+        let main_url = tx_url(Network::Mainnet, "abcd");
+        let test_url = tx_url(Network::Testnet, "abcd");
+        let dev_url = tx_url(Network::Devnet, "abcd");
+
+        assert_eq!(
+            explorer_tooltip("transaction", &main_url, Network::Mainnet),
+            "View transaction on explorer.scruple.money\nhttps://explorer.scruple.money/tx/abcd"
+        );
+        assert_eq!(
+            explorer_tooltip("transaction", &test_url, Network::Testnet),
+            "View transaction on explorer.scruple.money/testnet\nhttps://explorer.scruple.money/testnet/tx/abcd"
+        );
+        assert_eq!(
+            explorer_tooltip("transaction", &dev_url, Network::Devnet),
+            "View transaction on explorer.scruple.money (mainnet explorer)\nhttps://explorer.scruple.money/tx/abcd"
+        );
     }
 }

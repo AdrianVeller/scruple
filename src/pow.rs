@@ -842,6 +842,20 @@ impl RandomXMiner {
         cancel: Arc<AtomicBool>,
         hash_counter: Arc<AtomicU64>,
     ) -> Result<Option<(BlockHeader, Hash32)>, PowError> {
+        self.mine_header_tracked(seed, template_header, threads, cancel, hash_counter, None)
+    }
+
+    /// Like [`Self::mine_header`], but additionally records the highest approximate hash
+    /// difficulty observed across all workers into `best_diff` (used by miner telemetry).
+    pub fn mine_header_tracked(
+        &mut self,
+        seed: Hash32,
+        template_header: BlockHeader,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        hash_counter: Arc<AtomicU64>,
+        best_diff: Option<Arc<AtomicU64>>,
+    ) -> Result<Option<(BlockHeader, Hash32)>, PowError> {
         // Validate target_bits up front before spawning workers.
         let target = bits_to_target(template_header.target_bits)?;
         if cancel.load(Ordering::Acquire) {
@@ -856,6 +870,10 @@ impl RandomXMiner {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
             let mut hdr_bytes = hdr.to_bytes();
+            let mut local_best = best_diff
+                .as_ref()
+                .map(|b| b.load(Ordering::Relaxed))
+                .unwrap_or(0);
             while !cancel.load(Ordering::Acquire) {
                 hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                     .copy_from_slice(&hdr.nonce.to_le_bytes());
@@ -866,6 +884,13 @@ impl RandomXMiner {
                     .try_into()
                     .map_err(|_| PowError::RandomX("unexpected hash length".into()))?;
                 hash_counter.fetch_add(1, Ordering::Relaxed);
+                if let Some(ref bd) = best_diff {
+                    let d = hash_difficulty_approx(&hash);
+                    if d > local_best {
+                        local_best = d;
+                        bd.fetch_max(d, Ordering::Relaxed);
+                    }
+                }
                 if U256::from_be_bytes(&hash) <= target {
                     return Ok(Some((hdr, hash)));
                 }
@@ -895,6 +920,7 @@ impl RandomXMiner {
             let err_w = Arc::clone(&first_err);
             let cache_w = shared_cache.clone();
             let dataset_w = shared_dataset.clone();
+            let best_w = best_diff.clone();
             let mut hdr = template_header.clone();
             hdr.nonce = start_nonce.wrapping_add(worker_idx as u64);
             let step = worker_count as u64;
@@ -922,6 +948,10 @@ impl RandomXMiner {
                     }
                 };
 
+                let mut local_best = best_w
+                    .as_ref()
+                    .map(|b| b.load(Ordering::Relaxed))
+                    .unwrap_or(0);
                 let mut hdr_bytes = hdr.to_bytes();
                 if let Some(g) = &idle_w {
                     g.lower_current_thread_priority();
@@ -957,6 +987,14 @@ impl RandomXMiner {
                         }
                     };
                     counter_w.fetch_add(1, Ordering::Relaxed);
+
+                    if let Some(ref bd) = best_w {
+                        let d = hash_difficulty_approx(&hash);
+                        if d > local_best {
+                            local_best = d;
+                            bd.fetch_max(d, Ordering::Relaxed);
+                        }
+                    }
 
                     if U256::from_be_bytes(&hash) <= target {
                         let mut slot = winner_w.lock().unwrap();

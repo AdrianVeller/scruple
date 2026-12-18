@@ -2404,7 +2404,7 @@ impl ScrupleApp {
         let mut refresh_now = false;
         let mut status_update: Option<(bool, String)> = None;
 
-        let vault_url = explorer::address_url(&vault_addr);
+        let vault_url = explorer::address_url(self.network, &vault_addr);
         let vault_tip = explorer::explorer_tooltip("multisig vault", &vault_url, self.network);
 
         let active_bal: VaultBalanceSummary = self
@@ -3304,7 +3304,7 @@ impl ScrupleApp {
                                     o.addr_version,
                                     &o.addr_hash,
                                 );
-                                let out_url = explorer::address_url(&a);
+                                let out_url = explorer::address_url(self.network, &a);
                                 let out_tip = explorer::explorer_tooltip(
                                     "recipient address",
                                     &out_url,
@@ -3924,7 +3924,7 @@ impl ScrupleApp {
                     );
 
                     ui.add_space(10.0);
-                    let tx_url = explorer::tx_url(&cel.txid_hex);
+                    let tx_url = explorer::tx_url(self.network, &cel.txid_hex);
                     let tx_tip = explorer::explorer_tooltip("transaction", &tx_url, self.network);
                     ui.horizontal(|ui| {
                         let row_w = 240.0_f32.min(ui.available_width());
@@ -4307,7 +4307,7 @@ impl ScrupleApp {
                         HistoryKind::SelfTransfer => (Icon::Repeat, p.info),
                     };
                     let mut ext_clicked = false;
-                    let tx_url = explorer::tx_url(&row.txid_hex);
+                    let tx_url = explorer::tx_url(self.network, &row.txid_hex);
                     let tx_tip = explorer::explorer_tooltip("transaction", &tx_url, self.network);
                     let row_frame = egui::Frame::new()
                         .corner_radius(CornerRadius::same(8))

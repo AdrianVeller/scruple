@@ -34,6 +34,8 @@ use scruple::wallet::{
 };
 use zeroize::Zeroizing;
 
+mod cli_ecash;
+
 #[cfg(unix)]
 mod signals {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,6 +107,14 @@ enum Commands {
     Multisig {
         #[command(subcommand)]
         action: MultisigAction,
+    },
+    /// Spending (SIP-0002 post-quantum federated eCash): instant private transfers, mints, deposits & withdrawals
+    #[command(visible_alias = "spending")]
+    Ecash {
+        #[command(flatten)]
+        common: cli_ecash::EcashCommonArgs,
+        #[command(subcommand)]
+        action: cli_ecash::EcashAction,
     },
     /// Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
     Node {
@@ -1570,6 +1580,7 @@ fn path_slots(cmd: &mut Commands) -> (Option<Network>, Option<&mut PathBuf>, Wal
             wallet,
             ..
         } => (*network, Some(data_dir), W::Required(wallet)),
+        Commands::Ecash { common, action } => cli_ecash::path_slots(common, action),
     }
 }
 
@@ -1600,7 +1611,7 @@ fn apply_sandbox_defaults(
         Some(dir) => dir.clone(),
         None => default_dir,
     };
-    if omitted("wallet") {
+    if !matches!(wallet, WalletSlot::None) && omitted("wallet") {
         match wallet {
             WalletSlot::Required(path) => *path = flatpak_default_wallet(&wallet_dir),
             WalletSlot::Optional(path) => *path = Some(flatpak_default_wallet(&wallet_dir)),
@@ -1616,6 +1627,7 @@ fn run() -> Result<(), String> {
         apply_sandbox_defaults(&mut cli.command, &matches, default_data_dir);
     }
     match cli.command {
+        Commands::Ecash { common, action } => cli_ecash::run_ecash(common, action)?,
         Commands::Wallet { action } => match action {
             WalletAction::New {
                 wallet,
@@ -3639,7 +3651,7 @@ mod tests {
                 assert_eq!(max_inbound, Some(256));
                 assert!(no_dns_seeds);
                 assert!(collect_dns_seeds(seeds.clone(), &params, true).is_empty());
-                assert_eq!(collect_dns_seeds(seeds, &params, false).len(), 3);
+                assert_eq!(collect_dns_seeds(seeds, &params, false).len(), 4);
             }
             _ => panic!("expected Node"),
         }
@@ -4499,6 +4511,327 @@ mod tests {
         for bad in [&b"y\n"[..], &b"no\n"[..], &b""[..]] {
             let mut r_bad = std::io::Cursor::new(bad);
             assert!(confirm_interactive_yes("sign", false, true, &mut r_bad, &mut out).is_err());
+        }
+    }
+
+    #[test]
+    fn ecash_cli_all_subcommands_and_sandbox_defaults() {
+        use cli_ecash::{CliMeltSpeed, DepositAction, EcashAction, MintAction, WithdrawAction};
+
+        // `spending` alias + `status` alias + global flags before or after subcommand.
+        let c1 = Cli::try_parse_from([
+            "scruple",
+            "spending",
+            "--network",
+            "testnet",
+            "--json",
+            "status",
+            "--with-saving",
+        ])
+        .unwrap();
+        match c1.command {
+            Commands::Ecash {
+                common,
+                action: EcashAction::Balance { with_saving, .. },
+            } => {
+                assert_eq!(common.network, Network::Testnet);
+                assert!(common.json);
+                assert!(with_saving);
+            }
+            _ => panic!("expected Ecash Balance"),
+        }
+
+        // Mints subcommands.
+        for args in [
+            vec!["scruple", "ecash", "mints", "list", "--network", "testnet"],
+            vec![
+                "scruple",
+                "ecash",
+                "mints",
+                "join",
+                "https://testmint.scruple.money",
+                "--cap",
+                "50",
+                "--restore",
+            ],
+            vec!["scruple", "ecash", "mints", "leave", "testmint", "--force"],
+            vec!["scruple", "ecash", "mints", "info", "testmint"],
+            vec!["scruple", "ecash", "mints", "select", "testmint"],
+            vec!["scruple", "ecash", "mints", "set-cap", "testmint", "250"],
+            vec!["scruple", "ecash", "mints", "sync"],
+            vec!["scruple", "ecash", "mints", "sync", "testmint"],
+            vec![
+                "scruple",
+                "ecash",
+                "mints",
+                "restore",
+                "testmint",
+                "--gap-limit",
+                "120",
+            ],
+            vec!["scruple", "ecash", "mints", "upgrade", "testmint"],
+            vec!["scruple", "ecash", "mints", "consolidate", "testmint"],
+        ] {
+            let parsed = Cli::try_parse_from(&args)
+                .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+            assert!(matches!(
+                parsed.command,
+                Commands::Ecash {
+                    action: EcashAction::Mints { .. },
+                    ..
+                }
+            ));
+        }
+
+        // Verify mint join args detail.
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "mints",
+            "join",
+            "https://g1.example",
+            "https://g2.example",
+            "--cap",
+            "25.5",
+            "--restore",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Mints {
+                        action: MintAction::Join { urls, cap, restore },
+                    },
+                ..
+            } => {
+                assert_eq!(urls.len(), 2);
+                assert_eq!(cap.as_deref(), Some("25.5"));
+                assert!(restore);
+            }
+            _ => panic!("expected MintAction::Join"),
+        }
+
+        // Send, receive, decode, pending, reclaim, history, recover.
+        for args in [
+            vec![
+                "scruple", "ecash", "send", "max", "--mint", "testmint", "--memo", "coffee",
+            ],
+            vec!["scruple", "ecash", "receive", "scashA123", "--auto-join"],
+            vec!["scruple", "ecash", "decode", "scashA123"],
+            vec!["scruple", "ecash", "pending", "--all"],
+            vec!["scruple", "ecash", "reclaim", "out_123"],
+            vec![
+                "scruple", "ecash", "history", "--mint", "testmint", "--limit", "25",
+            ],
+            vec!["scruple", "ecash", "recover"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "failed to parse {args:?}"
+            );
+        }
+
+        // Deposit both subcommand and direct forms.
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "--network",
+            "testnet",
+            "deposit",
+            "create",
+            "1.5",
+            "--pay",
+            "--wait",
+            "--fee-rate",
+            "2",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Deposit {
+                        sub: Some(DepositAction::Create { amount, opts }),
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(amount, "1.5");
+                assert!(opts.pay);
+                assert!(opts.wait);
+                assert_eq!(opts.fee_rate, 2);
+            }
+            _ => panic!("expected DepositAction::Create"),
+        }
+
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "deposit",
+            "2.0",
+            "--pay",
+            "--network",
+            "testnet",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                common,
+                action:
+                    EcashAction::Deposit {
+                        sub: None,
+                        amount,
+                        opts,
+                    },
+            } => {
+                assert_eq!(common.network, Network::Testnet);
+                assert_eq!(amount.as_deref(), Some("2.0"));
+                assert!(opts.pay);
+            }
+            _ => panic!("expected direct Deposit"),
+        }
+
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "deposit",
+            "status",
+            "q_abc",
+            "--network",
+            "testnet",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Deposit {
+                        sub: Some(DepositAction::Status { quote_id, .. }),
+                        ..
+                    },
+                ..
+            } => assert_eq!(quote_id, "q_abc"),
+            _ => panic!("expected DepositAction::Status"),
+        }
+
+        match Cli::try_parse_from(["scruple", "ecash", "deposit", "claim", "q_abc"])
+            .unwrap()
+            .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Deposit {
+                        sub: Some(DepositAction::Claim { quote_id, .. }),
+                        ..
+                    },
+                ..
+            } => assert_eq!(quote_id, "q_abc"),
+            _ => panic!("expected DepositAction::Claim"),
+        }
+
+        // Withdraw direct & status forms.
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "withdraw",
+            "max",
+            "--speed",
+            "immediate",
+            "--wait",
+            "--network",
+            "testnet",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Withdraw {
+                        sub: None,
+                        amount,
+                        speed,
+                        wait,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("max"));
+                assert_eq!(speed, CliMeltSpeed::Immediate);
+                assert!(wait);
+            }
+            _ => panic!("expected direct Withdraw"),
+        }
+
+        match Cli::try_parse_from([
+            "scruple",
+            "ecash",
+            "withdraw",
+            "status",
+            "m_123",
+            "--network",
+            "testnet",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ecash {
+                action:
+                    EcashAction::Withdraw {
+                        sub: Some(WithdrawAction::Status { quote_id, .. }),
+                        ..
+                    },
+                ..
+            } => assert_eq!(quote_id, "m_123"),
+            _ => panic!("expected WithdrawAction::Status"),
+        }
+
+        // Flatpak sandbox defaults: omitted wallet/data-dir redirect to GUI testnet dir;
+        // explicit `--wallet` / `--data-dir` (before OR after subcommand) are preserved.
+        match parse_in_sandbox(&["scruple", "ecash", "--network", "testnet", "balance"]) {
+            Commands::Ecash { common, .. } => {
+                assert_eq!(common.data_dir, PathBuf::from("/xdg/scruple/testnet"));
+                assert_eq!(
+                    common.wallet,
+                    PathBuf::from("/xdg/scruple/testnet/wallets/wallet.json")
+                );
+            }
+            _ => panic!("expected Ecash"),
+        }
+        match parse_in_sandbox(&[
+            "scruple",
+            "ecash",
+            "--network",
+            "testnet",
+            "--wallet",
+            "/custom/w.json",
+            "--data-dir",
+            "/custom/data",
+            "mints",
+            "list",
+        ]) {
+            Commands::Ecash { common, .. } => {
+                assert_eq!(common.wallet, PathBuf::from("/custom/w.json"));
+                assert_eq!(common.data_dir, PathBuf::from("/custom/data"));
+            }
+            _ => panic!("expected Ecash"),
+        }
+        match parse_in_sandbox(&[
+            "scruple",
+            "ecash",
+            "mints",
+            "list",
+            "--network",
+            "testnet",
+            "--wallet",
+            "/after/w.json",
+        ]) {
+            Commands::Ecash { common, .. } => {
+                assert_eq!(common.wallet, PathBuf::from("/after/w.json"));
+                assert_eq!(common.data_dir, PathBuf::from("/xdg/scruple/testnet"));
+            }
+            _ => panic!("expected Ecash"),
         }
     }
 }

@@ -649,6 +649,60 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, size: f32, tooltip: &st
     resp
 }
 
+/// Subtle, minimal circular `?` help icon that opens a calm rich tooltip on hover or focus.
+pub fn help_tooltip(
+    ui: &mut Ui,
+    p: &Palette,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) -> Response {
+    fn show_body<F: FnOnce(&mut Ui)>(ui: &mut Ui, max_width: f32, content: Option<F>) {
+        if let Some(add_contents) = content {
+            ui.set_max_width(max_width);
+            egui::Frame::NONE
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_max_width((max_width - 8.0).max(160.0));
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    add_contents(ui);
+                });
+        }
+    }
+
+    let size = 16.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::Help);
+
+    if resp.clicked() {
+        if resp.has_focus() {
+            resp.surrender_focus();
+        } else {
+            resp.request_focus();
+        }
+    } else if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        resp.surrender_focus();
+    }
+
+    let active = resp.hovered() || resp.has_focus();
+    let painter = ui.painter();
+    if active {
+        painter.circle_filled(rect.center(), size * 0.42, p.bg_hover);
+    }
+    paint_icon(
+        painter,
+        rect,
+        Icon::HelpCircle,
+        if active { p.text_primary } else { p.text_muted },
+    );
+
+    let mut add_contents = Some(add_contents);
+    let resp = resp.on_hover_ui(|ui| show_body(ui, max_width, add_contents.take()));
+    if add_contents.is_some() && resp.has_focus() {
+        resp.show_tooltip_ui(|ui| show_body(ui, max_width, add_contents.take()));
+    }
+    resp
+}
+
 /// Sidebar navigation row with active sage pill highlight and left accent indicator.
 pub fn nav_item(
     ui: &mut Ui,
@@ -1688,6 +1742,65 @@ mod tests {
                     "expected right group to wrap below left at {viewport_w}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn help_tooltip_renders_cleanly_on_hover_and_focus_in_dark_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode);
+            let ctx = egui::Context::default();
+            crate::theme::apply_theme(&ctx, mode);
+
+            let mut icon_rect = Rect::NOTHING;
+            let mut icon_id = None;
+            let mut tooltip_rendered = false;
+
+            // Frame 1: locate the compact 16x16 icon at rest (no tooltip yet).
+            let raw1 = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0))),
+                ..Default::default()
+            };
+            let mut out1 = ctx.run_ui(raw1, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = help_tooltip(ui, &p, 300.0, |ui| {
+                        tooltip_rendered = true;
+                        ui.label("Spending (eCash)");
+                    });
+                    icon_rect = resp.rect;
+                    icon_id = Some(resp.id);
+                });
+            });
+            out1.textures_delta.clear();
+            assert_eq!(icon_rect.size(), Vec2::splat(16.0));
+            assert!(!tooltip_rendered, "tooltip should remain closed at rest");
+
+            // Frame 2: keyboard focus opens the tooltip cleanly.
+            ctx.memory_mut(|m| m.request_focus(icon_id.unwrap()));
+            let raw2 = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0))),
+                ..Default::default()
+            };
+            let mut out2 = ctx.run_ui(raw2, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    help_tooltip(ui, &p, 300.0, |ui| {
+                        tooltip_rendered = true;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Spending (eCash)")
+                                    .font(FontId::new(13.0, font_bold()))
+                                    .color(p.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+            out2.textures_delta.clear();
+            assert!(
+                tooltip_rendered,
+                "tooltip should render cleanly when focused ({mode:?})"
+            );
         }
     }
 }

@@ -138,7 +138,7 @@ Scruple ships with a dedicated public **Testnet** (`--network testnet`) isolated
 
 Nodes resolve built-in DNS seeds via multi-record `A`/`AAAA` lookups on startup (and periodically whenever isolated with `0` connected peers). To operate public seeds under `scruple.money`, publish standard DNS `A`/`AAAA` records pointing to your VPS seed IPs:
 
-- **Testnet:** `seed1.testnet.scruple.money`, `seed2.testnet.scruple.money`, `seed3.testnet.scruple.money` (port `28333`)
+- **Testnet:** `seed1.testnet.scruple.money`, `seed2.testnet.scruple.money`, `seed3.testnet.scruple.money`, `seed-testnet.shaving.kiwi` (port `28333`)
 - **Mainnet:** `seed1.scruple.money`, `seed2.scruple.money`, `seed3.scruple.money`, `vm-2294.lnvps.cloud` (port `18333`)
 
 Each hostname may publish multiple `A`/`AAAA` records; Scruple expands all returned addresses while strictly enforcing `/16` IPv4 and `/32` IPv6 outbound diversity across untrusted DNS and gossiped peers.

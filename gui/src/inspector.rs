@@ -116,7 +116,7 @@ impl ScrupleApp {
             hairline(ui, p);
             ui.add_space(10.0);
 
-            let tx_explorer_url = explorer::tx_url(&entry.txid_hex);
+            let tx_explorer_url = explorer::tx_url(self.network, &entry.txid_hex);
             let tx_tip = explorer::explorer_tooltip("transaction", &tx_explorer_url, self.network);
 
             egui::ScrollArea::vertical()
@@ -155,7 +155,7 @@ impl ScrupleApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match entry.height {
                                 Some(h) => {
-                                    let blk_url = explorer::block_height_url(h);
+                                    let blk_url = explorer::block_height_url(self.network, h);
                                     let blk_tip = explorer::explorer_tooltip(
                                         &format!("block #{h}"),
                                         &blk_url,
@@ -305,7 +305,8 @@ impl ScrupleApp {
                     if !entry.wallet_inputs.is_empty() {
                         section_heading(ui, p, "Your Inputs");
                         for inp in &entry.wallet_inputs {
-                            let blk_url = explorer::block_height_url(inp.outpoint.height);
+                            let blk_url =
+                                explorer::block_height_url(self.network, inp.outpoint.height);
                             let blk_tip = explorer::explorer_tooltip(
                                 &format!("block #{}", inp.outpoint.height),
                                 &blk_url,
@@ -347,7 +348,7 @@ impl ScrupleApp {
                                 .cloned()
                                 .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
                             let addr_lbl = labels.get(&addr).map(String::as_str);
-                            let addr_url = explorer::address_url(&addr);
+                            let addr_url = explorer::address_url(self.network, &addr);
                             let addr_tip =
                                 explorer::explorer_tooltip("address", &addr_url, self.network);
                             ui.horizontal(|ui| {
@@ -388,7 +389,7 @@ impl ScrupleApp {
                                 .get(&o.out_index)
                                 .cloned()
                                 .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
-                            let addr_url = explorer::address_url(&addr);
+                            let addr_url = explorer::address_url(self.network, &addr);
                             let addr_tip =
                                 explorer::explorer_tooltip("address", &addr_url, self.network);
                             ui.horizontal(|ui| {
@@ -534,13 +535,13 @@ impl ScrupleApp {
             }
             ui.add_space(10.0);
 
-            let blk_url = explorer::block_height_url(op.height);
+            let blk_url = explorer::block_height_url(self.network, op.height);
             let blk_tip = explorer::explorer_tooltip(
                 &format!("block #{}", op.height),
                 &blk_url,
                 self.network,
             );
-            let addr_url = explorer::address_url(&addr_str);
+            let addr_url = explorer::address_url(self.network, &addr_str);
             let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
 
             ui.horizontal(|ui| {
@@ -697,7 +698,7 @@ impl ScrupleApp {
             });
             ui.add_space(10.0);
 
-            let addr_url = explorer::address_url(address);
+            let addr_url = explorer::address_url(self.network, address);
             let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
             inset_well(ui, p, |ui| {
                 if explorer_link_wrap(

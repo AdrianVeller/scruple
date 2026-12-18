@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use scruple::crypto::{format_address, parse_address, Hash32};
+use scruple::ecash::EcashActivityRecord;
 use scruple::p2p::PeerDirection;
 use scruple::params::{
     NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD,
@@ -18,6 +19,8 @@ use scruple::params::{
 };
 use scruple::rpc::SpendableUtxo;
 
+use crate::ecash::{ActivityPocketFilter, EcashModal, MoneyPocket};
+use crate::ecash_view::ecash_activity_meta;
 use crate::explorer;
 use crate::icons::{paint_icon, paint_scruple_emblem, Icon};
 use crate::inspector::CoinInspectorAction;
@@ -30,14 +33,14 @@ use crate::snapshot::{merge_history_rows, ChainTxHistoryRow, HistoryKind, UiSnap
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     action_button, card, card_eyebrow, compact_card, explorer_link, explorer_link_wrap, hairline,
-    icon_button, inset_well, metric_tile_grid, nav_item, pill_badge, qr_card, scruple_label,
-    search_input, segmented_control, small_pill_button, status_dot, status_pill, toolbar_row,
-    tx_direction_icon, ButtonTone, MetricTile,
+    help_tooltip, icon_button, inset_well, metric_tile_grid, nav_item, pill_badge, qr_card,
+    scruple_label, search_input, segmented_control, small_pill_button, status_dot, status_pill,
+    toolbar_row, tx_direction_icon, ButtonTone, MetricTile,
 };
 use crate::visualizer::VisualizerView;
 use crate::{
-    fmt_grains, fmt_time, fmt_xsl, fmt_xsl_sym, outpoint_key, short, AddrFilter, AddrHashLookup,
-    Dialog, NodeSubView, ScrupleApp, Tab,
+    fmt_grains, fmt_time, fmt_xsl_clean, fmt_xsl_sym, outpoint_key, short, AddrFilter,
+    AddrHashLookup, Dialog, NodeSubView, ScrupleApp, Tab,
 };
 
 pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize) -> String {
@@ -95,6 +98,20 @@ pub(crate) fn fmt_duration_compact(secs: u64) -> String {
     }
 }
 
+enum UnifiedActivityItem {
+    Spending(EcashActivityRecord),
+    Saving(ChainTxHistoryRow),
+}
+
+impl UnifiedActivityItem {
+    fn timestamp(&self) -> u64 {
+        match self {
+            Self::Spending(r) => r.timestamp_unix,
+            Self::Saving(r) => r.timestamp,
+        }
+    }
+}
+
 fn history_kind_style(kind: HistoryKind, p: &Palette) -> (Icon, Color32) {
     match kind {
         HistoryKind::Mined => (Icon::Cpu, p.warning),
@@ -102,6 +119,72 @@ fn history_kind_style(kind: HistoryKind, p: &Palette) -> (Icon, Color32) {
         HistoryKind::Sent => (Icon::ArrowUpRight, p.danger),
         HistoryKind::SelfTransfer => (Icon::Repeat, p.info),
     }
+}
+
+pub(crate) fn render_pocket_help_tooltip(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    intro: &str,
+    benefits: &str,
+    tradeoffs: &str,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .font(FontId::new(13.0, font_bold()))
+                    .color(p.text_primary),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(intro)
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(p.text_secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(2.0);
+        hairline(ui, p);
+        ui.add_space(2.0);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new("Benefits")
+                    .font(FontId::new(11.5, font_bold()))
+                    .color(p.success),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(benefits)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new("Trade-offs")
+                    .font(FontId::new(11.5, font_bold()))
+                    .color(p.warning),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tradeoffs)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+        });
+    });
 }
 
 impl ScrupleApp {
@@ -415,9 +498,18 @@ impl ScrupleApp {
                     .map(|b| b.utxo_count)
                     .filter(|&n| n > 0)
                     .map(|n| n.to_string());
+                let transfer_pending = self.visible_inflight_transfer_count(Some(snap));
+                let transfer_badge = (transfer_pending > 0).then(|| transfer_pending.to_string());
+                let transfer_dot = (transfer_pending > 0).then_some(p.warning);
+                let unclaimed_count = self.ecash.unclaimed_outgoing_count();
+                let activity_badge = (unclaimed_count > 0).then(|| unclaimed_count.to_string());
+                let mint_attention_dot = self
+                    .ecash
+                    .any_mint_needs_attention()
+                    .then_some(p.warning);
                 let peer_badge = snap.peer_infos.len().to_string();
 
-                // 3. GROUPED NAVIGATION RAIL (10 explicit destinations across 3 groups; scroll-safe)
+                // 3. UNIFIED MONEY-FIRST NAVIGATION RAIL
                 let avail_h = (ui.available_height() - 62.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_nav_scroll")
@@ -470,15 +562,47 @@ impl ScrupleApp {
                         if nav_item(
                             ui,
                             p,
+                            self.tab == Tab::Transfer,
+                            Icon::ArrowLeftRight,
+                            "Move Money",
+                            transfer_badge.as_deref(),
+                            transfer_dot,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Transfer;
+                        }
+                        if nav_item(
+                            ui,
+                            p,
                             self.tab == Tab::Activity,
                             Icon::Activity,
                             "Activity",
-                            None,
+                            activity_badge.as_deref(),
                             None,
                         )
                         .clicked()
                         {
                             self.tab = Tab::Activity;
+                        }
+
+                        // GROUP 2: MANAGE
+                        ui.add_space(10.0);
+                        card_eyebrow(ui, p, "Manage");
+                        ui.add_space(5.0);
+
+                        if nav_item(
+                            ui,
+                            p,
+                            self.tab == Tab::Mints,
+                            Icon::Bank,
+                            "Mints",
+                            None,
+                            mint_attention_dot,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Mints;
                         }
                         if nav_item(
                             ui,
@@ -736,22 +860,21 @@ impl ScrupleApp {
         let init_dataset = self.miner.initializing_dataset.load(Ordering::Relaxed);
 
         let (title, subtitle) = match self.tab {
-            Tab::Overview => (
-                "Portfolio",
-                "Wallet balances, recent ledger activity, and embedded node status",
+            Tab::Overview => ("Portfolio", "Your Spending and Saving accounts"),
+            Tab::Send => match self.ecash.send_pocket {
+                MoneyPocket::Spending => ("Send", "Send instant everyday cash"),
+                MoneyPocket::Saving => ("Send", "Send directly on the blockchain"),
+            },
+            Tab::Receive => match self.ecash.receive_pocket {
+                MoneyPocket::Spending => ("Receive", "Accept an instant payment code or QR"),
+                MoneyPocket::Saving => ("Receive", "Share your blockchain address to receive XSL"),
+            },
+            Tab::Transfer => (
+                "Move Money",
+                "Transfer between your Saving and Spending accounts",
             ),
-            Tab::Send => (
-                "Send XSL",
-                "Construct, preview, and sign SQIsign-L1 transactions with live fee tiers",
-            ),
-            Tab::Receive => (
-                "Receive XSL",
-                "Fresh even-index HD receiving addresses with scannable QR codes",
-            ),
-            Tab::Activity => (
-                "Activity",
-                "On-chain & pending mempool transaction ledger with inline inspector",
-            ),
+            Tab::Activity => ("Activity", "Spending and Saving history"),
+            Tab::Mints => ("Mints", "Manage federated eCash mints, limits, and recovery"),
             Tab::Coins => (
                 "Coins & Addresses",
                 "Manage individual UTXOs, coin labels, freezes, and coin-control spends",
@@ -834,8 +957,42 @@ impl ScrupleApp {
             },
         );
 
-        // Single-level sub-navigation pills inside top header for multi-view workspaces
-        if matches!(self.tab, Tab::Coins | Tab::Addresses) {
+        // Single-level sub-navigation / pocket switcher inside top header
+        if self.tab == Tab::Send {
+            ui.add_space(10.0);
+            segmented_control(
+                ui,
+                p,
+                &mut self.ecash.send_pocket,
+                &[
+                    (MoneyPocket::Spending, "Spending"),
+                    (MoneyPocket::Saving, "Saving"),
+                ],
+            );
+        } else if self.tab == Tab::Receive {
+            ui.add_space(10.0);
+            segmented_control(
+                ui,
+                p,
+                &mut self.ecash.receive_pocket,
+                &[
+                    (MoneyPocket::Spending, "Spending"),
+                    (MoneyPocket::Saving, "Saving"),
+                ],
+            );
+        } else if self.tab == Tab::Activity {
+            ui.add_space(10.0);
+            segmented_control(
+                ui,
+                p,
+                &mut self.ecash.activity_filter,
+                &[
+                    (ActivityPocketFilter::All, "All"),
+                    (ActivityPocketFilter::Spending, "Spending"),
+                    (ActivityPocketFilter::Saving, "Saving"),
+                ],
+            );
+        } else if matches!(self.tab, Tab::Coins | Tab::Addresses) {
             ui.add_space(10.0);
             let mut sub = self.tab;
             if segmented_control(
@@ -976,153 +1133,152 @@ impl ScrupleApp {
                         });
                     });
                 } else if let Some(bal) = snap.wallet_balance {
-                    let total = bal
+                    let saving_total = bal
                         .spendable
                         .saturating_add(snap.frozen_balance)
                         .saturating_add(bal.immature)
                         .saturating_add(snap.unconfirmed_in_grains);
-                    let has_in = snap.unconfirmed_in_grains > 0;
-                    let has_out = bal.pending_outgoing > 0;
-                    let has_frozen = snap.frozen_balance > 0 || snap.frozen_count > 0;
-                    let mempool_locked_lbl = if (has_in || has_out) && has_frozen {
-                        "MEMPOOL & FROZEN"
-                    } else if has_frozen {
-                        "FROZEN COINS"
-                    } else if has_in || has_out {
-                        "MEMPOOL"
-                    } else {
-                        "MEMPOOL / LOCKED"
-                    };
-                    let (mempool_locked_val, mempool_locked_col) = if has_out {
-                        (format!("-{}", fmt_xsl_sym(bal.pending_outgoing)), p.info)
-                    } else if has_in {
-                        (format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains)), p.warning)
-                    } else if has_frozen {
-                        (fmt_xsl_sym(snap.frozen_balance), p.cyan)
-                    } else {
-                        (fmt_xsl_sym(0), p.text_secondary)
-                    };
-                    let mut sub_parts: Vec<String> = Vec::new();
-                    if has_out && has_in {
-                        sub_parts.push(format!("+{} in", fmt_xsl(snap.unconfirmed_in_grains)));
-                    } else if !has_out && has_in {
-                        sub_parts.push(match (
-                            snap.unconfirmed_change_grains > 0,
-                            snap.unconfirmed_received_grains > 0,
-                        ) {
-                            (true, true) => "change + incoming".to_owned(),
-                            (true, false) => "change returning".to_owned(),
-                            (false, true) => "incoming in mempool".to_owned(),
-                            (false, false) => "in mempool".to_owned(),
-                        });
-                    } else if has_out {
-                        sub_parts.push(format!("{} gr spent", fmt_grains(bal.pending_outgoing)));
-                    }
-                    if has_frozen {
-                        if has_out || has_in {
-                            sub_parts.push(format!(
-                                "{} frozen ({})",
-                                fmt_xsl(snap.frozen_balance),
-                                snap.frozen_count
-                            ));
-                        } else {
-                            sub_parts.push(format!("{} frozen coin(s)", snap.frozen_count));
-                        }
-                    }
-                    let mempool_locked_sub = if sub_parts.is_empty() {
-                        "all confirmed".to_owned()
-                    } else {
-                        sub_parts.join(" · ")
-                    };
+                    let ecash_snap_ref = self.ecash.snapshot.as_ref();
+                    let ecash_avail = ecash_snap_ref
+                        .map(|s| s.total_available_grains)
+                        .unwrap_or(0);
+                    let ecash_pending = self.funded_pending_ecash_grains(Some(snap));
+                    let ecash_unclaimed_count = self.ecash.unclaimed_outgoing_count();
+                    let ecash_needs_attention = self.ecash.any_mint_needs_attention();
+                    let combined_ready = bal.spendable.saturating_add(ecash_avail);
+                    let combined_pending = saving_total
+                        .saturating_sub(bal.spendable)
+                        .saturating_add(ecash_pending);
 
+                    // 1A. CALM TOTAL BALANCE HERO (generous whitespace, zero badge clutter)
                     card(ui, p, |ui| {
+                        ui.add_space(6.0);
                         toolbar_row(
                             ui,
-                            64.0,
-                            230.0,
+                            24.0,
+                            130.0,
                             |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                                        card_eyebrow(ui, p, "Spendable Balance");
-                                        if let Some((wname, enc)) = &wallet_meta {
-                                            pill_badge(ui, p, wname, p.accent);
-                                            if *enc {
-                                                pill_badge(ui, p, "Encrypted", p.info);
-                                            } else if small_pill_button(
-                                                ui,
-                                                p,
-                                                "Unencrypted \u{2014} Encrypt now",
-                                                Some(Icon::Lock),
-                                                Some(p.warning),
-                                            )
-                                            .on_hover_text(
-                                                "This wallet file is stored WITHOUT a passphrase: anyone who can read the file can spend your funds. Click to encrypt it with Argon2id + ChaCha20-Poly1305.",
-                                            )
-                                            .clicked()
-                                            {
-                                                self.dialog = Some(Dialog::Encrypt {
-                                                    passphrase: String::new(),
-                                                    confirm: String::new(),
-                                                    error: None,
-                                                });
-                                            }
-                                        }
-                                        if snap.unconfirmed_in_grains > 0 {
-                                            status_pill(
-                                                ui,
-                                                p,
-                                                &format!(
-                                                    "Unconfirmed +{SYMBOL} {}",
-                                                    fmt_xsl(snap.unconfirmed_in_grains)
-                                                ),
-                                                p.warning,
-                                                true,
-                                            );
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        scruple_label(
-                                            ui,
-                                            p,
-                                            &format!("{SYMBOL} {}", fmt_xsl(bal.spendable)),
-                                            FontId::new(34.0, font_bold()),
-                                            p.text_primary,
-                                        );
-                                        ui.label(
-                                            RichText::new(TICKER)
-                                                .font(FontId::new(18.0, font_semibold()))
-                                                .color(p.accent),
-                                        );
-                                    });
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} grains ready to spend · Total {} {TICKER} at height #{}",
-                                            fmt_grains(bal.spendable),
-                                            fmt_xsl(total),
-                                            snap.height
-                                        ))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(p.text_muted),
-                                    );
-                                });
+                                card_eyebrow(ui, p, "Total Balance");
                             },
                             |ui| {
-                                if action_button(
-                                    ui,
-                                    p,
-                                    "Receive",
-                                    Some(Icon::Receive),
-                                    ButtonTone::Secondary,
-                                    true,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    self.tab = Tab::Receive;
+                                if let Some((_, enc)) = &wallet_meta {
+                                    if !*enc
+                                        && small_pill_button(
+                                            ui,
+                                            p,
+                                            "Encrypt wallet",
+                                            Some(Icon::Lock),
+                                            Some(p.warning),
+                                        )
+                                        .on_hover_text(
+                                            "Add a passphrase to protect your wallet file on disk.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.dialog = Some(Dialog::Encrypt {
+                                            passphrase: String::new(),
+                                            confirm: String::new(),
+                                            error: None,
+                                        });
+                                    }
                                 }
+                            },
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(fmt_xsl_clean(combined_ready))
+                                .font(FontId::new(36.0, font_bold()))
+                                .color(p.text_primary),
+                        );
+                        if combined_pending > 0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "+{} pending or maturing",
+                                    fmt_xsl_clean(combined_pending)
+                                ))
+                                .font(FontId::new(12.5, FontFamily::Proportional))
+                                .color(p.text_muted),
+                            );
+                        }
+                        ui.add_space(6.0);
+                    });
+
+                    // 1B. TWO BALANCED ACCOUNT CARDS: SPENDING + SAVING
+                    let render_spending_pocket = |app: &mut Self, ui: &mut Ui| {
+                        card(ui, p, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                paint_icon(ui.painter(), ic_r, Icon::Bolt, p.accent);
+                                ui.label(
+                                    RichText::new("Spending")
+                                        .font(FontId::new(16.0, font_bold()))
+                                        .color(p.text_primary),
+                                );
+                                help_tooltip(ui, p, 300.0, |ui| {
+                                    render_pocket_help_tooltip(
+                                        ui,
+                                        p,
+                                        "Spending (eCash)",
+                                        "Everyday digital cash held with a federated mint.",
+                                        "Instant payments (no waiting for blocks), private (off the public blockchain), and near-zero fees.",
+                                        "Held in custody by the mint's guardians — great for everyday cash, while larger balances belong in Saving. Recoverable with your 24-word backup phrase as long as the mint stays online.",
+                                    );
+                                });
+                            });
+                            ui.label(
+                                RichText::new("Everyday cash · Instant")
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(fmt_xsl_clean(ecash_avail))
+                                    .font(FontId::new(26.0, font_bold()))
+                                    .color(p.text_primary),
+                            );
+
+                            // Subtle status line ONLY if something is pending or needs attention
+                            if ecash_needs_attention {
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("Mint needs attention")
+                                                .font(FontId::new(12.0, font_semibold()))
+                                                .color(p.warning),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    app.tab = Tab::Mints;
+                                }
+                            } else if ecash_pending > 0 || ecash_unclaimed_count > 0 {
+                                let mut parts = Vec::new();
+                                if ecash_pending > 0 {
+                                    parts.push(format!("{} pending", fmt_xsl_clean(ecash_pending)));
+                                }
+                                if ecash_unclaimed_count > 0 {
+                                    parts.push(format!(
+                                        "{ecash_unclaimed_count} waiting to be claimed"
+                                    ));
+                                }
+                                ui.label(
+                                    RichText::new(parts.join(" · "))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.warning),
+                                );
+                            } else {
+                                ui.add_space(16.0);
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 if action_button(
                                     ui,
                                     p,
@@ -1134,83 +1290,187 @@ impl ScrupleApp {
                                 )
                                 .clicked()
                                 {
-                                    self.tab = Tab::Send;
+                                    app.ecash.send_pocket = MoneyPocket::Spending;
+                                    app.tab = Tab::Send;
                                 }
-                            },
-                        );
-
-                        ui.add_space(10.0);
-                        hairline(ui, p);
-                        ui.add_space(10.0);
-
-                        let strip_cols: usize = if ui.available_width() >= 600.0 { 4 } else { 2 };
-                        let gap = 14.0_f32;
-                        let col_w =
-                            ((ui.available_width() - gap * (strip_cols as f32 - 1.0)) / strip_cols as f32)
-                                .max(110.0);
-                        let metrics = [
-                            (
-                                "TOTAL BALANCE",
-                                fmt_xsl_sym(total),
-                                format!("{} gr", fmt_grains(total)),
-                                p.text_primary,
-                            ),
-                            (
-                                "IMMATURE REWARDS",
-                                fmt_xsl_sym(bal.immature),
-                                format!("{} gr coinbase lock", fmt_grains(bal.immature)),
-                                if bal.immature > 0 { p.warning } else { p.text_secondary },
-                            ),
-                            (
-                                mempool_locked_lbl,
-                                mempool_locked_val,
-                                mempool_locked_sub,
-                                mempool_locked_col,
-                            ),
-                            (
-                                "ACTIVE COINS",
-                                format!("{} UTXO(s)", bal.utxo_count),
-                                format!("height #{}", snap.height),
-                                p.accent,
-                            ),
-                        ];
-                        for row in metrics.chunks(strip_cols) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (lbl, val, sub, val_col) in row {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(col_w, 0.0),
-                                        Layout::top_down(Align::LEFT),
-                                        |ui| {
-                                            ui.set_min_width(col_w);
-                                            ui.set_max_width(col_w);
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.label(
-                                                RichText::new(*lbl)
-                                                    .font(FontId::new(10.0, font_semibold()))
-                                                    .color(p.text_muted),
-                                            );
-                                            scruple_label(
-                                                ui,
-                                                p,
-                                                val,
-                                                FontId::new(15.0, FontFamily::Monospace),
-                                                *val_col,
-                                            );
-                                            ui.label(
-                                                RichText::new(sub)
-                                                    .font(FontId::new(11.0, FontFamily::Monospace))
-                                                    .color(p.text_muted),
-                                            );
-                                        },
-                                    );
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Receive",
+                                    Some(Icon::Receive),
+                                    ButtonTone::Secondary,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    app.ecash.receive_pocket = MoneyPocket::Spending;
+                                    app.tab = Tab::Receive;
                                 }
                             });
-                            if strip_cols == 2 {
-                                ui.add_space(6.0);
+                        });
+                    };
+
+                    let render_saving_pocket = |app: &mut Self, ui: &mut Ui| {
+                        card(ui, p, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                paint_icon(ui.painter(), ic_r, Icon::Coins, p.info);
+                                ui.label(
+                                    RichText::new("Saving")
+                                        .font(FontId::new(16.0, font_bold()))
+                                        .color(p.text_primary),
+                                );
+                                help_tooltip(ui, p, 300.0, |ui| {
+                                    render_pocket_help_tooltip(
+                                        ui,
+                                        p,
+                                        "Saving (On-chain)",
+                                        "Long-term savings stored directly on the Scruple blockchain.",
+                                        "Full self-custody — only you control the keys, with no mint or third party to trust.",
+                                        "Slower (waits for block confirmations), higher network fees, and recorded on the public blockchain. Best for larger amounts and long-term storage.",
+                                    );
+                                });
+                            });
+                            ui.label(
+                                RichText::new("On-chain vault")
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(fmt_xsl_clean(bal.spendable))
+                                    .font(FontId::new(26.0, font_bold()))
+                                    .color(p.text_primary),
+                            );
+
+                            // Subtle pending / immature line ONLY if non-zero
+                            let mut saving_notes = Vec::new();
+                            if snap.unconfirmed_in_grains > 0 {
+                                saving_notes.push(format!(
+                                    "+{} confirming",
+                                    fmt_xsl_clean(snap.unconfirmed_in_grains)
+                                ));
                             }
-                        }
-                    });
+                            if bal.pending_outgoing > 0 {
+                                saving_notes.push(format!(
+                                    "-{} sending",
+                                    fmt_xsl_clean(bal.pending_outgoing)
+                                ));
+                            }
+                            if bal.immature > 0 {
+                                saving_notes.push(format!(
+                                    "{} maturing",
+                                    fmt_xsl_clean(bal.immature)
+                                ));
+                            }
+                            if snap.frozen_balance > 0 {
+                                saving_notes.push(format!(
+                                    "{} frozen",
+                                    fmt_xsl_clean(snap.frozen_balance)
+                                ));
+                            }
+                            if !saving_notes.is_empty() {
+                                ui.label(
+                                    RichText::new(saving_notes.join(" · "))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_secondary),
+                                );
+                            } else {
+                                ui.add_space(16.0);
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Send",
+                                    Some(Icon::Send),
+                                    ButtonTone::Primary,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    app.ecash.send_pocket = MoneyPocket::Saving;
+                                    app.tab = Tab::Send;
+                                }
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Receive",
+                                    Some(Icon::Receive),
+                                    ButtonTone::Secondary,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    app.ecash.receive_pocket = MoneyPocket::Saving;
+                                    app.tab = Tab::Receive;
+                                }
+                            });
+                        });
+                    };
+
+                    if ui.available_width() >= 700.0 {
+                        ui.columns(2, |cols| {
+                            render_spending_pocket(self, &mut cols[0]);
+                            render_saving_pocket(self, &mut cols[1]);
+                        });
+                    } else {
+                        render_spending_pocket(self, ui);
+                        render_saving_pocket(self, ui);
+                    }
+
+                    // 1C. QUIET CROSS-POCKET STRIP
+                    let strip_resp = egui::Frame::new()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            toolbar_row(
+                                ui,
+                                24.0,
+                                90.0,
+                                |ui| {
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    paint_icon(
+                                        ui.painter(),
+                                        ic_r,
+                                        Icon::ArrowLeftRight,
+                                        p.accent,
+                                    );
+                                    ui.label(
+                                        RichText::new("Move money between Saving & Spending")
+                                            .font(FontId::new(13.5, font_semibold()))
+                                            .color(p.text_primary),
+                                    );
+                                },
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Transfer →")
+                                            .font(FontId::new(12.5, font_semibold()))
+                                            .color(p.accent),
+                                    );
+                                },
+                            );
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if strip_resp.clicked() {
+                        self.tab = Tab::Transfer;
+                    }
                 }
 
                 // 2. DEDICATED NODE & MINER SUBSYSTEM CARDS (2-line separation prevents pill/telemetry collisions)
@@ -1457,16 +1717,180 @@ impl ScrupleApp {
             });
     }
 
+    fn render_unified_activity_rows(
+        &mut self,
+        ui: &mut Ui,
+        items: &[UnifiedActivityItem],
+        p: &Palette,
+    ) {
+        let mut open_ecash: Option<(EcashActivityRecord, String)> = None;
+        let mut open_saving: Option<ChainTxHistoryRow> = None;
+
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                hairline(ui, p);
+            }
+            let (icon, col, title, subtitle, amount_text, amount_col) = match item {
+                UnifiedActivityItem::Spending(rec) => {
+                    let (lbl, ic, c, is_credit) = ecash_activity_meta(rec.kind, p);
+                    let sign = if is_credit { "+" } else { "-" };
+                    let mut sub_parts = vec!["Spending".to_string()];
+                    if let Some(m) = &rec.memo {
+                        if !m.is_empty() {
+                            sub_parts.push(short(m, 24));
+                        }
+                    }
+                    sub_parts.push(fmt_time(rec.timestamp_unix));
+                    (
+                        ic,
+                        c,
+                        lbl.to_string(),
+                        sub_parts.join(" · "),
+                        format!("{sign}{}", fmt_xsl_clean(rec.amount_grains)),
+                        if is_credit { p.success } else { p.text_primary },
+                    )
+                }
+                UnifiedActivityItem::Saving(row) => {
+                    let (ic, c) = history_kind_style(row.kind, p);
+                    let lbl = match row.kind {
+                        HistoryKind::Received => "Received",
+                        HistoryKind::Sent => "Sent",
+                        HistoryKind::Mined => "Mined",
+                        HistoryKind::SelfTransfer => "Self transfer",
+                    };
+                    let (sign, amt_col) = if row.net_amount > 0 {
+                        ("+", p.success)
+                    } else if row.net_amount < 0 {
+                        ("-", p.text_primary)
+                    } else {
+                        ("", p.text_secondary)
+                    };
+                    let mut sub_parts = vec!["Saving".to_string()];
+                    if !row.confirmed {
+                        sub_parts.push("Confirming".into());
+                    }
+                    sub_parts.push(fmt_time(row.timestamp));
+                    (
+                        ic,
+                        c,
+                        lbl.to_string(),
+                        sub_parts.join(" · "),
+                        format!("{sign}{}", fmt_xsl_clean(row.net_amount.unsigned_abs())),
+                        amt_col,
+                    )
+                }
+            };
+
+            let row_resp = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::symmetric(4, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    toolbar_row(
+                        ui,
+                        32.0,
+                        120.0,
+                        |ui| {
+                            tx_direction_icon(ui, p, icon, col);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(&title)
+                                        .font(FontId::new(13.5, font_semibold()))
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(&subtitle)
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
+                                );
+                            });
+                        },
+                        |ui| {
+                            ui.label(
+                                RichText::new(&amount_text)
+                                    .font(FontId::new(13.5, font_semibold()))
+                                    .color(amount_col),
+                            );
+                        },
+                    );
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+
+            if row_resp.clicked() {
+                match item {
+                    UnifiedActivityItem::Spending(rec) => {
+                        let fed_name = self.ecash.fed_name(&rec.fed_id);
+                        open_ecash = Some((rec.clone(), fed_name));
+                    }
+                    UnifiedActivityItem::Saving(row) => {
+                        open_saving = Some(row.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some((record, fed_name)) = open_ecash {
+            self.ecash.modal = Some(EcashModal::ActivityDetail { record, fed_name });
+        } else if let Some(entry) = open_saving {
+            self.dialog = Some(Dialog::TxDetail {
+                entry: Box::new(entry),
+            });
+        }
+    }
+
+    fn collect_unified_activity(
+        &self,
+        snap: &UiSnapshot,
+        local_hist: &[scruple::wallet::TxHistoryEntry],
+        filter: ActivityPocketFilter,
+    ) -> Vec<UnifiedActivityItem> {
+        let mut items: Vec<UnifiedActivityItem> = Vec::new();
+        if matches!(
+            filter,
+            ActivityPocketFilter::All | ActivityPocketFilter::Saving
+        ) {
+            for row in merge_history_rows(&snap.chain_history, local_hist) {
+                items.push(UnifiedActivityItem::Saving(row));
+            }
+        }
+        if matches!(
+            filter,
+            ActivityPocketFilter::All | ActivityPocketFilter::Spending
+        ) {
+            if let Some(es) = &self.ecash.snapshot {
+                for rec in &es.activity {
+                    items.push(UnifiedActivityItem::Spending(rec.clone()));
+                }
+            }
+        }
+        items.sort_by_key(|item| std::cmp::Reverse(item.timestamp()));
+        items
+    }
+
     fn render_overview_recent_activity(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         let local_hist = self
             .active_wallet
             .lock()
             .unwrap()
             .as_ref()
-            .map(|aw| aw.wallet.tx_history.clone())
+            .map(|aw| {
+                aw.wallet
+                    .tx_history
+                    .iter()
+                    .filter(|e| {
+                        e.confirmed
+                            || !crate::ecash_view::tx_status_is_invalidated(
+                                aw.wallet.tx_statuses.get(&e.txid_hex),
+                            )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
-        let merged = merge_history_rows(&snap.chain_history, &local_hist);
-        let maturity = NetworkParams::for_network(self.network).coinbase_maturity;
+        let unified = self.collect_unified_activity(snap, &local_hist, ActivityPocketFilter::All);
 
         card(ui, p, |ui| {
             toolbar_row(
@@ -1479,240 +1903,34 @@ impl ScrupleApp {
                             .font(FontId::new(14.5, font_bold()))
                             .color(p.text_primary),
                     );
-                    if snap.history_scanning {
-                        pill_badge(ui, p, "Syncing…", p.warning);
-                    }
                 },
                 |ui| {
                     if small_pill_button(ui, p, "View All", None, None).clicked() {
+                        self.ecash.activity_filter = ActivityPocketFilter::All;
                         self.tab = Tab::Activity;
                     }
                 },
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
 
-            if merged.is_empty() {
+            if unified.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(14.0);
                     ui.label(
-                        RichText::new("No transactions yet")
-                            .font(FontId::new(13.0, font_semibold()))
+                        RichText::new("No activity yet")
+                            .font(FontId::new(13.5, font_semibold()))
                             .color(p.text_secondary),
                     );
                     ui.label(
-                        RichText::new("Receive XSL or mine a block to see wallet activity here.")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                        RichText::new("Payments you send or receive will appear here.")
+                            .font(FontId::new(12.0, FontFamily::Proportional))
                             .color(p.text_muted),
                     );
                     ui.add_space(14.0);
                 });
             } else {
-                let inner_w = (ui.available_width() - LEDGER_PAD_X * 2.0 - 2.0).max(280.0);
-                let show_fee_col = inner_w >= 620.0;
-                let specs: Vec<(ColSpec, Align)> = if show_fee_col {
-                    vec![
-                        (ColSpec::Flex(1.0, 220.0), Align::LEFT),
-                        (ColSpec::Fixed(132.0), Align::LEFT),
-                        (ColSpec::Fixed(96.0), Align::RIGHT),
-                        (ColSpec::Fixed(178.0), Align::RIGHT),
-                    ]
-                } else {
-                    vec![
-                        (ColSpec::Flex(1.0, 165.0), Align::LEFT),
-                        (ColSpec::Fixed(104.0), Align::LEFT),
-                        (ColSpec::Fixed(148.0), Align::RIGHT),
-                    ]
-                };
-                let (tracks, total_w) = resolve_tracks(inner_w, LEDGER_COL_GAP, &specs);
-                let mut open_txid: Option<String> = None;
-                let mut open_url: Option<String> = None;
-                render_ledger_viewport(ui, "overview_recent_ledger", total_w, |ui| {
-                    if show_fee_col {
-                        render_locked_header(
-                            ui,
-                            p,
-                            &tracks,
-                            &["Transaction", "Status", "Fee", "Net Amount"],
-                            total_w,
-                        );
-                    } else {
-                        render_locked_header(
-                            ui,
-                            p,
-                            &tracks,
-                            &["Transaction", "Status", "Net Amount"],
-                            total_w,
-                        );
-                    }
-
-                    for row in merged.iter().take(6) {
-                        let (icon, kind_col) = history_kind_style(row.kind, p);
-                        let mut ext_clicked = false;
-                        let tx_url = explorer::tx_url(&row.txid_hex);
-                        let tx_tip =
-                            explorer::explorer_tooltip("transaction", &tx_url, self.network);
-                        let (sign, amt_col) = if row.net_amount > 0 {
-                            (Some('+'), p.success)
-                        } else if row.net_amount < 0 {
-                            (Some('-'), p.danger)
-                        } else {
-                            (None, p.text_secondary)
-                        };
-
-                        let resp = render_locked_row(
-                            ui,
-                            p,
-                            56.0,
-                            total_w,
-                            false,
-                            true,
-                            &tracks,
-                            |col_idx, ui, cell_rect| match col_idx {
-                                0 => {
-                                    tx_direction_icon(ui, p, icon, kind_col);
-                                    let text_rect = egui::Rect::from_min_max(
-                                        Pos2::new(
-                                            (cell_rect.min.x + 36.0).min(cell_rect.max.x),
-                                            cell_rect.min.y,
-                                        ),
-                                        cell_rect.max,
-                                    );
-                                    render_cell_vstack(ui, text_rect, Align::LEFT, 33.0, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.label(
-                                                RichText::new(row.kind.label())
-                                                    .font(FontId::new(13.0, font_semibold()))
-                                                    .color(p.text_primary),
-                                            );
-                                            let shown_tx = fit_str_middle(
-                                                &row.txid_hex,
-                                                (text_rect.width() - 95.0).max(85.0),
-                                                6.8,
-                                                7,
-                                            );
-                                            if explorer_link(
-                                                ui,
-                                                p,
-                                                &shown_tx,
-                                                FontId::new(11.5, FontFamily::Monospace),
-                                                p.text_muted,
-                                                &tx_tip,
-                                            )
-                                            .clicked()
-                                            {
-                                                ext_clicked = true;
-                                                open_url = Some(tx_url.clone());
-                                            }
-                                        });
-                                        ui.label(
-                                            RichText::new(fmt_time(row.timestamp))
-                                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                                .color(p.text_muted),
-                                        );
-                                    });
-                                }
-                                1 => {
-                                    render_cell_vstack(ui, cell_rect, Align::LEFT, 34.0, |ui| {
-                                        if !row.confirmed {
-                                            status_pill(
-                                                ui,
-                                                p,
-                                                if row.in_mempool {
-                                                    "Mempool"
-                                                } else {
-                                                    "Unconfirmed"
-                                                },
-                                                p.warning,
-                                                true,
-                                            );
-                                            ui.label(
-                                                RichText::new("0 conf")
-                                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                                    .color(p.text_muted),
-                                            );
-                                        } else if row.coinbase && row.confirmations < maturity {
-                                            pill_badge(
-                                                ui,
-                                                p,
-                                                &format!(
-                                                    "Maturing {}/{}",
-                                                    row.confirmations, maturity
-                                                ),
-                                                p.warning,
-                                            );
-                                            ui.label(
-                                                RichText::new(
-                                                    row.height
-                                                        .map(|h| format!("#{h}"))
-                                                        .unwrap_or_else(|| "Pruned".into()),
-                                                )
-                                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                                .color(p.text_muted),
-                                            );
-                                        } else {
-                                            let blk_lbl = row
-                                                .height
-                                                .map(|h| format!("#{h}"))
-                                                .unwrap_or_else(|| "Pruned".into());
-                                            ui.label(
-                                                RichText::new(blk_lbl)
-                                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                                    .color(p.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} conf",
-                                                    row.confirmations
-                                                ))
-                                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                                .color(p.text_muted),
-                                            );
-                                        }
-                                    });
-                                }
-                                2 if show_fee_col => {
-                                    let fee_lbl = if row.coinbase {
-                                        "Coinbase".to_string()
-                                    } else {
-                                        format!("{} gr", fmt_grains(row.fee))
-                                    };
-                                    ui.label(
-                                        RichText::new(fee_lbl)
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(p.text_muted),
-                                    );
-                                }
-                                _ => {
-                                    tabular_xsl_label(
-                                        ui,
-                                        p,
-                                        row.net_amount.unsigned_abs(),
-                                        sign,
-                                        amt_col,
-                                        12.5,
-                                    );
-                                }
-                            },
-                        );
-
-                        if !ext_clicked
-                            && resp
-                                .on_hover_text("Open transaction in Activity inspector")
-                                .clicked()
-                        {
-                            open_txid = Some(row.txid_hex.clone());
-                        }
-                    }
-                });
-                if let Some(url) = open_url {
-                    self.open_explorer_url(&url);
-                } else if let Some(txid) = open_txid {
-                    self.view.hist_query.clear();
-                    self.view.hist_dir = 0;
-                    self.view.selected_txid = Some(txid);
-                    self.tab = Tab::Activity;
-                }
+                let top: Vec<UnifiedActivityItem> = unified.into_iter().take(6).collect();
+                self.render_unified_activity_rows(ui, &top, p);
             }
         });
     }
@@ -1722,19 +1940,89 @@ impl ScrupleApp {
     pub(crate) fn tab_activity(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         let activity_wallet = {
             let guard = self.active_wallet.lock().unwrap();
-            guard
-                .as_ref()
-                .map(|aw| (aw.wallet.tx_history.clone(), aw.wallet.labels.clone()))
+            guard.as_ref().map(|aw| {
+                let hist = aw
+                    .wallet
+                    .tx_history
+                    .iter()
+                    .filter(|e| {
+                        e.confirmed
+                            || !crate::ecash_view::tx_status_is_invalidated(
+                                aw.wallet.tx_statuses.get(&e.txid_hex),
+                            )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (hist, aw.wallet.labels.clone())
+            })
         };
         let Some((local_hist, labels)) = activity_wallet else {
-            self.render_wallet_required_empty(
-                ui,
-                p,
-                "Open a wallet to inspect transaction activity.",
-            );
+            self.render_wallet_required_empty(ui, p, "Open a wallet to inspect activity.");
             return;
         };
-        let merged = merge_history_rows(&snap.chain_history, &local_hist);
+
+        // Saving-only filter keeps the full on-chain inspector & filters
+        if self.ecash.activity_filter == ActivityPocketFilter::Saving {
+            self.render_saving_activity_tab(ui, snap, &local_hist, &labels, p);
+            return;
+        }
+
+        let filter = self.ecash.activity_filter;
+        let unified = self.collect_unified_activity(snap, &local_hist, filter);
+
+        egui::ScrollArea::vertical()
+            .id_salt("unified_activity_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
+
+                if filter == ActivityPocketFilter::Spending && self.render_ecash_guards(ui, p) {
+                    ui.add_space(16.0);
+                    return;
+                }
+
+                // Calm top banner ONLY if there are unclaimed sent payments
+                self.render_unclaimed_payments_banner(ui, p);
+
+                // Calm read-only in-progress transfers card ONLY if visible Saving <-> Spending transfers exist
+                self.render_active_transfers_strip(ui, snap, p);
+
+                if unified.is_empty() {
+                    card(ui, p, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new("No activity yet")
+                                    .font(FontId::new(14.5, font_semibold()))
+                                    .color(p.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new("Payments and transfers you make will appear here.")
+                                    .font(FontId::new(12.5, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(24.0);
+                        });
+                    });
+                } else {
+                    card(ui, p, |ui| {
+                        self.render_unified_activity_rows(ui, &unified, p);
+                    });
+                }
+
+                ui.add_space(16.0);
+            });
+    }
+
+    fn render_saving_activity_tab(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        local_hist: &[scruple::wallet::TxHistoryEntry],
+        labels: &HashMap<String, String>,
+        p: &Palette,
+    ) {
+        let merged = merge_history_rows(&snap.chain_history, local_hist);
         let maturity = NetworkParams::for_network(self.network).coinbase_maturity;
 
         // Toolbar
@@ -2079,7 +2367,7 @@ impl ScrupleApp {
             },
             |app, ui| {
                 if let Some(ref entry) = selected_row {
-                    if app.render_tx_inspector(ui, entry, &labels, maturity, p) {
+                    if app.render_tx_inspector(ui, entry, labels, maturity, p) {
                         app.view.selected_txid = None;
                     }
                 }
@@ -2930,6 +3218,10 @@ impl ScrupleApp {
     // ------------------------------------------------------------ tab: send
 
     pub(crate) fn tab_send(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
+        if self.ecash.send_pocket == MoneyPocket::Spending {
+            self.render_send_spending(ui, p);
+            return;
+        }
         if !self.is_wallet_open() {
             self.render_wallet_required_empty(
                 ui,
@@ -3028,7 +3320,7 @@ impl ScrupleApp {
                         |ui| match parsed_recipient {
                             Ok((v, _)) => {
                                 let trimmed = self.view.send_to.trim();
-                                let url = explorer::address_url(trimmed);
+                                let url = explorer::address_url(self.network, trimmed);
                                 let tip = explorer::explorer_tooltip(
                                     "recipient address",
                                     &url,
@@ -3455,6 +3747,10 @@ impl ScrupleApp {
     // ------------------------------------------------------------ tab: receive
 
     pub(crate) fn tab_receive(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
+        if self.ecash.receive_pocket == MoneyPocket::Spending {
+            self.render_receive_spending(ui, p);
+            return;
+        }
         if !self.is_wallet_open() {
             self.render_wallet_required_empty(
                 ui,
@@ -3506,7 +3802,7 @@ impl ScrupleApp {
                                     pill_badge(ui, p, &idx_str, p.accent);
                                 });
 
-                                let addr_url = explorer::address_url(addr);
+                                let addr_url = explorer::address_url(self.network, addr);
                                 let addr_tip =
                                     explorer::explorer_tooltip("address", &addr_url, self.network);
                                 inset_well(ui, p, |ui| {
@@ -3668,7 +3964,7 @@ impl ScrupleApp {
                                     .map(String::as_str)
                                     .unwrap_or("");
                                 let is_copied = self.was_just_copied(&k.address);
-                                let row_url = explorer::address_url(&k.address);
+                                let row_url = explorer::address_url(self.network, &k.address);
                                 let row_tip = explorer::explorer_tooltip(
                                     "address",
                                     &row_url,
@@ -4809,13 +5105,13 @@ impl ScrupleApp {
                         );
                     }
                     for (h, hash, txs, bytes, ts) in &snap.recent_blocks {
-                        let h_url = explorer::block_height_url(*h);
+                        let h_url = explorer::block_height_url(self.network, *h);
                         let h_tip = explorer::explorer_tooltip(
                             &format!("block #{h}"),
                             &h_url,
                             self.network,
                         );
-                        let hash_url = explorer::block_hash_url(hash);
+                        let hash_url = explorer::block_hash_url(self.network, hash);
                         let hash_tip = explorer::explorer_tooltip("block", &hash_url, self.network);
                         if wide {
                             render_locked_row(
@@ -4995,7 +5291,7 @@ impl ScrupleApp {
                         total_w,
                     );
                     for m in &snap.mempool_summary.txs {
-                        let tx_url = explorer::tx_url(&m.txid);
+                        let tx_url = explorer::tx_url(self.network, &m.txid);
                         let tx_tip =
                             explorer::explorer_tooltip("transaction", &tx_url, self.network);
                         render_locked_row(
@@ -5119,7 +5415,7 @@ impl ScrupleApp {
                     if snap.tip_hash.is_empty() {
                         ui.monospace("—");
                     } else {
-                        let tip_url = explorer::block_hash_url(&snap.tip_hash);
+                        let tip_url = explorer::block_hash_url(self.network, &snap.tip_hash);
                         let tip_t = explorer::explorer_tooltip("tip block", &tip_url, self.network);
                         if explorer_link(
                             ui,
@@ -5138,7 +5434,8 @@ impl ScrupleApp {
 
                     ui.label(RichText::new("Genesis Hash").color(p.text_muted));
                     ui.horizontal(|ui| {
-                        let gen_url = explorer::block_hash_url(&self.static_info.genesis_hash);
+                        let gen_url =
+                            explorer::block_hash_url(self.network, &self.static_info.genesis_hash);
                         let gen_tip =
                             explorer::explorer_tooltip("genesis block", &gen_url, self.network);
                         if explorer_link(
@@ -5223,12 +5520,15 @@ impl ScrupleApp {
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Escape hatch: only use if a broadcast transaction was dropped from the mempool.",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Escape hatch: clears local pending outgoing UTXO locks without marking transaction history abandoned. Unlocking locks does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed.",
+                            )
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_muted),
                         )
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(p.text_muted),
+                        .wrap(),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -5268,6 +5568,9 @@ impl ScrupleApp {
                                     None,
                                     Some(p.warning),
                                 )
+                                .on_hover_text(
+                                    "Release local pending outgoing UTXO locks only (does not cancel a broadcast transaction on the network or mark history abandoned)",
+                                )
                                 .clicked()
                                 {
                                     {
@@ -5278,7 +5581,7 @@ impl ScrupleApp {
                                         }
                                     }
                                     self.mark_wallet_dirty();
-                                    self.set_ok("Cleared pending outgoing UTXO locks.");
+                                    self.set_ok("Cleared pending outgoing UTXO locks (any already-broadcast transaction may still confirm on the network).");
                                 }
                             });
                         });

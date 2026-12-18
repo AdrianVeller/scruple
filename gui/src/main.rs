@@ -3,6 +3,8 @@
 
 mod byoe;
 mod dialogs;
+mod ecash;
+mod ecash_view;
 mod explorer;
 mod fees;
 mod icons;
@@ -54,6 +56,7 @@ use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 
 use byoe::ByoeWizardState;
+use ecash::{EcashUiState, MoneyPocket};
 use miner::{
     load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
     spawn_single_block_miner, MinerControl, MinerSettings, SavedPoolEntry,
@@ -98,7 +101,7 @@ struct Args {
     /// Open this wallet (by name) from --wallets on startup
     #[arg(long)]
     open: Option<String>,
-    /// Initial tab: overview, activity, addresses, coins, send, receive, multisig, node
+    /// Initial tab: overview, send, receive, transfer, activity, mints, coins, addresses, multisig, solo, pool, node, visualizer
     #[arg(long, default_value = "overview")]
     tab: String,
     /// TCP P2P bind address (defaults to 0.0.0.0:<network default_p2p_port>; use --no-listen for outbound-only mode)
@@ -168,6 +171,22 @@ pub(crate) fn fmt_xsl(grains: u64) -> String {
 
 pub(crate) fn fmt_xsl_sym(grains: u64) -> String {
     format!("{SYMBOL} {} {TICKER}", fmt_xsl(grains))
+}
+
+/// Clean single-baseline currency string without superscripted `℈` (e.g. `"0.01 XSL"`).
+pub(crate) fn fmt_xsl_clean(grains: u64) -> String {
+    format!("{} {TICKER}", fmt_xsl(grains))
+}
+
+/// Plain-English fee string avoiding `"grains"` jargon on everyday payment screens.
+pub(crate) fn fmt_fee_plain(fee_grains: u64) -> String {
+    if fee_grains == 0 {
+        "Fee: free".into()
+    } else if fee_grains < 100 {
+        format!("Fee: < 0.000001 {TICKER}")
+    } else {
+        format!("Fee: {} {TICKER}", fmt_xsl(fee_grains))
+    }
 }
 
 pub(crate) fn fmt_xsl_signed(grains: i64) -> String {
@@ -276,11 +295,13 @@ impl AddrHashLookup for KeyRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
     Overview,
-    Activity,
-    Addresses,
-    Coins,
     Send,
     Receive,
+    Transfer,
+    Activity,
+    Mints,
+    Addresses,
+    Coins,
     Multisig,
     Visualizer,
     SoloMiner,
@@ -546,8 +567,10 @@ pub(crate) struct ScrupleApp {
     pub(crate) hashrate_history: VecDeque<u64>,
     last_hashrate_sample: Instant,
 
-    // Multisig & UI navigation / dialogs / visual polish
+    // Multisig, eCash & UI navigation / dialogs / visual polish
     pub(crate) multisig: MultisigState,
+    pub(crate) ecash: EcashUiState,
+    pub(crate) egui_ctx: Option<egui::Context>,
     pub(crate) tab: Tab,
     pub(crate) node_sub_view: NodeSubView,
     pub(crate) wallet_tools_open: bool,
@@ -632,7 +655,16 @@ impl ScrupleApp {
             Arc::clone(&pool_poller_exited),
         );
 
-        Self {
+        let default_pocket = if network.ecash_supported() {
+            MoneyPocket::Spending
+        } else {
+            MoneyPocket::Saving
+        };
+        let mut ecash = EcashUiState::default();
+        ecash.send_pocket = default_pocket;
+        ecash.receive_pocket = default_pocket;
+
+        let mut app = Self {
             ctx,
             data_dir,
             network,
@@ -680,6 +712,8 @@ impl ScrupleApp {
             hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
             last_hashrate_sample: Instant::now(),
             multisig: MultisigState::default(),
+            ecash,
+            egui_ctx: None,
             tab: initial_tab,
             node_sub_view: NodeSubView::Peers,
             wallet_tools_open: false,
@@ -691,6 +725,28 @@ impl ScrupleApp {
             theme_applied: None,
             copied_feedback: None,
             pool_chart_share_mode: false,
+        };
+        app.reopen_ecash_for_active_wallet(None);
+        app
+    }
+
+    pub(crate) fn reopen_ecash_for_active_wallet(&mut self, repaint_ctx: Option<egui::Context>) {
+        let info = {
+            let guard = self.active_wallet.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|aw| (aw.path.clone(), aw.wallet.clone(), aw.passphrase.clone()))
+        };
+        if let Some((path, wallet, passphrase)) = info {
+            self.ecash.open_for_wallet(
+                path,
+                wallet,
+                self.network,
+                passphrase,
+                repaint_ctx.or_else(|| self.egui_ctx.clone()),
+            );
+        } else {
+            self.ecash.close_and_zeroize();
         }
     }
 
@@ -797,6 +853,7 @@ impl ScrupleApp {
             d.zeroize_secrets();
         }
         self.multisig.reset_wizard_and_secrets();
+        self.ecash.close_and_zeroize();
         let mut guard = self.active_wallet.lock().unwrap();
         if let Some(mut aw) = guard.take() {
             aw.zeroize_passphrase();
@@ -830,6 +887,7 @@ impl ScrupleApp {
         self.view = WalletViewState::default();
         self.pool_account_opt_in_url = None;
         self.last_reconciled_height = u64::MAX;
+        self.reopen_ecash_for_active_wallet(None);
         self.sync_pool_visualizer_target();
         self.mark_wallet_dirty();
     }
@@ -882,6 +940,7 @@ impl ScrupleApp {
             }
         };
         self.multisig.reset_wizard_and_secrets();
+        self.ecash.close_and_zeroize();
         self.view = WalletViewState::default();
         self.pool_account_opt_in_url = None;
         self.last_reconciled_height = u64::MAX;
@@ -934,6 +993,7 @@ impl ScrupleApp {
         snap_header_height: u64,
         snap_wallet_path: &Option<PathBuf>,
         owned: &Option<(u64, HashSet<OutPoint>)>,
+        snap_utxos: &[scruple::rpc::SpendableUtxo],
     ) {
         let Some((owned_height, live_outpoints)) = owned else {
             return;
@@ -961,12 +1021,27 @@ impl ScrupleApp {
                 let before_pending = aw.wallet.pending_spent.len();
                 let before_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
-                aw.wallet
-                    .reconcile_with_owned_outpoints_at_height(live_outpoints, Some(snap_height));
+                let before_statuses = aw.wallet.tx_statuses.len();
+                let before_raw = aw.wallet.pending_tx_raw.len();
+                if snap_utxos.len() == live_outpoints.len() {
+                    let utxo_map: HashMap<OutPoint, Utxo> = snap_utxos
+                        .iter()
+                        .map(|s| (s.outpoint, s.utxo.clone()))
+                        .collect();
+                    aw.wallet
+                        .reconcile_with_utxos_at_height(&utxo_map, Some(snap_height));
+                } else {
+                    aw.wallet.reconcile_with_owned_outpoints_at_height(
+                        live_outpoints,
+                        Some(snap_height),
+                    );
+                }
                 let after_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
                 if aw.wallet.pending_spent.len() != before_pending
                     || after_unconfirmed != before_unconfirmed
+                    || aw.wallet.tx_statuses.len() != before_statuses
+                    || aw.wallet.pending_tx_raw.len() != before_raw
                 {
                     let _ = aw.save_locked();
                     true
@@ -1723,6 +1798,13 @@ impl ScrupleApp {
             Ordering::Release,
         );
 
+        // Stop webcam automatically whenever not on Receive (Spending).
+        if !(self.tab == Tab::Receive && self.ecash.receive_pocket == MoneyPocket::Spending)
+            && self.ecash.webcam_scanner.is_some()
+        {
+            self.ecash.stop_webcam();
+        }
+
         // Main content canvas with generous margins
         let central_frame = egui::Frame::new()
             .fill(palette.bg_canvas)
@@ -1734,11 +1816,13 @@ impl ScrupleApp {
                 self.render_page_header(ui, snap, &palette);
                 match self.tab {
                     Tab::Overview => self.tab_overview(ui, snap, &palette),
-                    Tab::Activity => self.tab_activity(ui, snap, &palette),
-                    Tab::Addresses => self.tab_addresses(ui, snap, &palette),
-                    Tab::Coins => self.tab_coins(ui, snap, &palette),
                     Tab::Send => self.tab_send(ui, snap, &palette),
                     Tab::Receive => self.tab_receive(ui, snap, &palette),
+                    Tab::Transfer => self.tab_transfer(ui, snap, &palette),
+                    Tab::Activity => self.tab_activity(ui, snap, &palette),
+                    Tab::Mints => self.tab_mints(ui, snap, &palette),
+                    Tab::Addresses => self.tab_addresses(ui, snap, &palette),
+                    Tab::Coins => self.tab_coins(ui, snap, &palette),
                     Tab::Multisig => self.tab_multisig(ui, snap, &palette),
                     Tab::Visualizer => self.tab_visualizer(ui, snap, &palette),
                     Tab::SoloMiner => self.tab_solo_miner(ui, snap, &palette),
@@ -1756,6 +1840,7 @@ impl ScrupleApp {
 
         // Dimmed-scrim elevated modals
         self.render_dialogs(&ctx, &snap.used_addr_hashes, &palette);
+        self.render_ecash_modals(&ctx, &palette);
     }
 }
 
@@ -1790,14 +1875,36 @@ impl eframe::App for ScrupleApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
 
-        // Smooth animation tick when mining/syncing, calm 500ms tick otherwise
+        // Smooth animation tick when mining/syncing/proving, calm 500ms tick otherwise
         let is_animating = self.miner.running.load(Ordering::Relaxed)
             || self.miner.single_running.load(Ordering::Relaxed)
-            || self.miner.initializing_dataset.load(Ordering::Relaxed);
+            || self.miner.initializing_dataset.load(Ordering::Relaxed)
+            || self.ecash.busy_label.is_some()
+            || self.ecash.webcam_scanner.is_some();
         ctx.request_repaint_after(Duration::from_millis(if is_animating { 60 } else { 500 }));
 
         self.sample_miner_hashrate();
+
+        for (is_err, msg) in self.ecash.poll_events() {
+            if is_err {
+                self.set_err(msg);
+            } else {
+                self.set_ok(msg);
+            }
+        }
+        let ecash_view_open = matches!(
+            self.tab,
+            Tab::Overview | Tab::Transfer | Tab::Mints | Tab::Activity
+        ) || (self.tab == Tab::Send
+            && self.ecash.send_pocket == MoneyPocket::Spending)
+            || (self.tab == Tab::Receive && self.ecash.receive_pocket == MoneyPocket::Spending);
+        if self.ecash.should_auto_poll(ecash_view_open) {
+            self.ecash.trigger_auto_poll();
+        }
 
         if let Some((is_err, msg)) = self.miner.take_event() {
             if is_err {
@@ -1825,6 +1932,7 @@ impl eframe::App for ScrupleApp {
             snap.header_height,
             &snap.wallet_path,
             &snap.owned_outpoints,
+            &snap.utxos,
         );
 
         self.render_frame_with_snapshot(ui, &snap);
@@ -1892,11 +2000,13 @@ fn check_storage_flags(prune: Option<u64>, txindex: bool) -> Result<(), String> 
 
 fn parse_tab(tab_str: &str) -> Tab {
     match tab_str.trim().to_ascii_lowercase().as_str() {
+        "spending" | "ecash" | "cash" | "send" => Tab::Send,
+        "receive" => Tab::Receive,
+        "transfer" | "move" => Tab::Transfer,
         "activity" => Tab::Activity,
+        "mints" => Tab::Mints,
         "addresses" => Tab::Addresses,
         "coins" => Tab::Coins,
-        "send" => Tab::Send,
-        "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
         "visualizer" | "charts" | "richlist" => Tab::Visualizer,
         "mining" | "miner" | "solo" | "solo-miner" => Tab::SoloMiner,
@@ -1904,6 +2014,13 @@ fn parse_tab(tab_str: &str) -> Tab {
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
     }
+}
+
+fn tab_requests_spending_pocket(tab_str: &str) -> bool {
+    matches!(
+        tab_str.trim().to_ascii_lowercase().as_str(),
+        "spending" | "ecash" | "cash"
+    )
 }
 
 fn dir_has_existing_scruple_data(dir: &Path) -> bool {
@@ -1995,6 +2112,7 @@ fn run_gui() -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| data_dir.join("wallets"));
     let initial_tab = parse_tab(&args.tab);
+    let initial_spending_pocket = tab_requests_spending_pocket(&args.tab);
     let initial_node_blocks = args.tab.trim().eq_ignore_ascii_case("blocks");
 
     if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
@@ -2169,6 +2287,9 @@ fn run_gui() -> Result<(), String> {
             );
             if initial_node_blocks {
                 app.node_sub_view = NodeSubView::BlocksMempool;
+            }
+            if initial_spending_pocket {
+                app.ecash.send_pocket = MoneyPocket::Spending;
             }
             Ok(Box::new(app))
         }),
@@ -2413,7 +2534,7 @@ mod tests {
         assert!(collect_dns_seeds(args_multi.seeds.clone(), &test_params, true).is_empty());
         assert_eq!(
             collect_dns_seeds(args_multi.seeds, &test_params, false).len(),
-            3
+            4
         );
 
         assert!(Args::try_parse_from(["scruple-gui", "--nostr-anchor", "00"]).is_err());
@@ -2740,6 +2861,14 @@ mod tests {
 
     #[test]
     fn parse_tab_handles_visualizer_and_pool_aliases() {
+        assert_eq!(parse_tab("spending"), Tab::Send);
+        assert_eq!(parse_tab("ecash"), Tab::Send);
+        assert!(tab_requests_spending_pocket("spending"));
+        assert!(tab_requests_spending_pocket("ecash"));
+        assert!(!tab_requests_spending_pocket("send"));
+        assert_eq!(parse_tab("transfer"), Tab::Transfer);
+        assert_eq!(parse_tab("move"), Tab::Transfer);
+        assert_eq!(parse_tab("mints"), Tab::Mints);
         assert_eq!(parse_tab("visualizer"), Tab::Visualizer);
         assert_eq!(parse_tab("  VISUALIZER "), Tab::Visualizer);
         assert_eq!(parse_tab("charts"), Tab::Visualizer);
@@ -3018,9 +3147,187 @@ mod tests {
         shutdown_headless_test_app(app, tmp_dir);
     }
 
+    fn make_rich_ecash_snapshot() -> scruple::ecash::EcashSnapshot {
+        use scruple::ecash::{
+            CustodyMode, EcashActivityKind, EcashActivityRecord, EcashSnapshot, FederationStatus,
+            FederationSummary, MeltState, MintQuoteState, OutgoingTokenRecord, OutgoingTokenStatus,
+            PendingDepositView, PendingWithdrawalView,
+        };
+        let fed_a = "aa".repeat(32);
+        let fed_b = "bb".repeat(32);
+        EcashSnapshot {
+            network: Network::Testnet,
+            sqisign_pubkey_hex: "11".repeat(83),
+            default_soft_balance_cap_grains: 10_000_000_000,
+            total_available_grains: 450_000_000,
+            total_pending_change_grains: 25_000_000,
+            total_pending_deposit_grains: 100_000_000,
+            total_pending_withdrawal_grains: 50_000_000,
+            total_pending_melt_grains: 75_000_000,
+            selected_fed_id: Some(fed_a.clone()),
+            default_mint_dismissed: false,
+            federations: vec![
+                FederationSummary {
+                    federation_id: fed_a.clone(),
+                    display_name: "Scruple Testnet Mint".into(),
+                    network: "testnet".into(),
+                    status: FederationStatus::Active,
+                    migration_target_fed_id: None,
+                    migration_deadline_unix: None,
+                    custody_mode: CustodyMode::FederatedXsl2Tiered,
+                    threshold: 3,
+                    guardians_total: 4,
+                    guardian_urls: vec![
+                        "https://testmint.scruple.money".into(),
+                        "https://g2.testmint.scruple.money".into(),
+                    ],
+                    guardian_names: vec!["Guardian 1".into(), "Guardian 2".into()],
+                    active_tree_id: 2,
+                    retired_tree_count: 1,
+                    earliest_retired_sunset_unix: Some(1_760_000_000),
+                    retired_note_count: 1,
+                    retired_grains: 50_000_000,
+                    swap_fee_grains: 1_000,
+                    min_melt_fee_reserve_grains: 25_000,
+                    min_mint_grains: 5_000,
+                    max_mint_grains: 100_000_000_000,
+                    min_melt_grains: 5_000,
+                    max_melt_grains: 100_000_000_000,
+                    standard_confirmations: 1,
+                    melt_batch_interval_secs: 600,
+                    epoch_id: 12,
+                    epoch_timestamp: 1_700_000_000,
+                    available_grains: 400_000_000,
+                    pending_melt_grains: 75_000_000,
+                    pending_change_grains: 25_000_000,
+                    pending_withdrawal_grains: 50_000_000,
+                    unspent_note_count: 3,
+                    soft_balance_cap_grains: 10_000_000_000,
+                    is_default: true,
+                    needs_consolidation: false,
+                },
+                FederationSummary {
+                    federation_id: fed_b.clone(),
+                    display_name: "mint2.example.org".into(),
+                    network: "testnet".into(),
+                    status: FederationStatus::Migrating,
+                    migration_target_fed_id: Some(fed_a.clone()),
+                    migration_deadline_unix: Some(1_760_000_000),
+                    custody_mode: CustodyMode::SingleNodeDev,
+                    threshold: 1,
+                    guardians_total: 1,
+                    guardian_urls: vec!["https://mint2.example.org".into()],
+                    guardian_names: vec!["Dev".into()],
+                    active_tree_id: 1,
+                    retired_tree_count: 0,
+                    earliest_retired_sunset_unix: None,
+                    retired_note_count: 0,
+                    retired_grains: 0,
+                    swap_fee_grains: 500,
+                    min_melt_fee_reserve_grains: 20_000,
+                    min_mint_grains: 5_000,
+                    max_mint_grains: 50_000_000_000,
+                    min_melt_grains: 5_000,
+                    max_melt_grains: 50_000_000_000,
+                    standard_confirmations: 2,
+                    melt_batch_interval_secs: 300,
+                    epoch_id: 3,
+                    epoch_timestamp: 1_700_000_000,
+                    available_grains: 50_000_000,
+                    pending_melt_grains: 0,
+                    pending_change_grains: 0,
+                    pending_withdrawal_grains: 0,
+                    unspent_note_count: 1,
+                    soft_balance_cap_grains: 5_000_000_000,
+                    is_default: false,
+                    needs_consolidation: true,
+                },
+            ],
+            notes: Vec::new(),
+            pending_deposits: vec![PendingDepositView {
+                fed_id: fed_a.clone(),
+                quote_id: "mq_test_1".into(),
+                address: format_address_bech32m(
+                    Network::Testnet,
+                    ADDR_VERSION_SQISIGN_L1,
+                    &[0x42u8; 32],
+                ),
+                amount_grains: 100_000_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 1,
+                state: MintQuoteState::Unpaid,
+                expiry_unix: 1_800_000_000,
+                monitor_until_unix: 1_800_000_000,
+                l1_txid: None,
+                additional_quote_ids: Vec::new(),
+            }],
+            pending_withdrawals: vec![PendingWithdrawalView {
+                fed_id: fed_a.clone(),
+                quote_id: "wd_test_1".into(),
+                request_id: "req_1".into(),
+                target_address: format_address_bech32m(
+                    Network::Testnet,
+                    ADDR_VERSION_SQISIGN_L1,
+                    &[0x24u8; 32],
+                ),
+                amount_grains: 50_000_000,
+                fee_reserve_grains: 25_000,
+                pending_change_grains: 25_000_000,
+                state: MeltState::Broadcast,
+                l1_txid: Some("de".repeat(32)),
+                confirmations: 0,
+                required_confirmations: 1,
+            }],
+            outgoing_tokens: vec![OutgoingTokenRecord {
+                id: "out_1".into(),
+                fed_id: fed_a.clone(),
+                amount_grains: 15_000_000,
+                fee_grains: 1_000,
+                memo: "Coffee split".into(),
+                token: "scashA_mock_bearer_token_for_layout_testing_only".into(),
+                tree_id: 2,
+                leaf_indices: vec![7],
+                nullifiers_hex: vec!["33".repeat(32)],
+                created_unix: 1_700_000_500,
+                status: OutgoingTokenStatus::Unclaimed,
+            }],
+            activity: vec![
+                EcashActivityRecord {
+                    id: "act_1".into(),
+                    kind: EcashActivityKind::Deposit,
+                    fed_id: fed_a.clone(),
+                    amount_grains: 500_000_000,
+                    fee_grains: 0,
+                    memo: None,
+                    l1_txid: Some("ab".repeat(32)),
+                    quote_id: Some("mq_0".into()),
+                    timestamp_unix: 1_700_000_100,
+                },
+                EcashActivityRecord {
+                    id: "act_2".into(),
+                    kind: EcashActivityKind::Sent,
+                    fed_id: fed_a,
+                    amount_grains: 15_000_000,
+                    fee_grains: 1_000,
+                    memo: Some("Coffee split".into()),
+                    l1_txid: None,
+                    quote_id: None,
+                    timestamp_unix: 1_700_000_500,
+                },
+            ],
+        }
+    }
+
     #[test]
     fn all_tabs_subtabs_and_themes_render_without_panic_or_horizontal_overflow() {
+        use crate::ecash::{
+            ActivityPocketFilter, CompletedTransferNotice, MoneyPocket, ReceivedPaymentSummary,
+            TransferDirection,
+        };
         use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::SendTokenResult;
+
         let (mut app, tmp_dir) = make_headless_test_app("all_tabs_ui", Tab::Overview);
         app.saved_pools = vec![crate::miner::SavedPoolEntry {
             name: "Mycelium Pool".into(),
@@ -3033,45 +3340,160 @@ mod tests {
         app.miner.running.store(true, Ordering::Relaxed);
         app.miner.pool_active.store(true, Ordering::Relaxed);
         app.miner.hashrate.store(3008, Ordering::Relaxed);
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(make_rich_ecash_snapshot());
+        let fed_id = app.ecash.snapshot.as_ref().unwrap().federations[0]
+            .federation_id
+            .clone();
 
         let snap = make_rich_ui_snapshot();
         let ctx = egui::Context::default();
         let h = 820.0_f32;
         let widths = [820.0_f32, 940.0, 1080.0, 1280.0, 1600.0];
 
+        let run_check = |app: &mut ScrupleApp, w: f32, label: &str| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            let max_x = max_clipped_x(&out);
+            assert!(
+                max_x <= w + 0.5,
+                "{label} ({:?}, w={w}) overflowed: max.x={max_x} > {w}",
+                app.theme
+            );
+        };
+
         let simple_tabs = [
             Tab::Overview,
-            Tab::Activity,
             Tab::Addresses,
             Tab::Coins,
-            Tab::Send,
-            Tab::Receive,
             Tab::Multisig,
             Tab::SoloMiner,
         ];
 
         for w in widths {
-            let themes = if (w - 1280.0).abs() < 1.0 {
+            let themes = if (w - 1280.0).abs() < 1.0 || (w - 820.0).abs() < 1.0 {
                 vec![ThemeMode::Dark, ThemeMode::Light]
             } else {
                 vec![ThemeMode::Dark]
             };
             for theme in themes {
                 app.theme = theme;
+
                 for tab in simple_tabs {
                     app.tab = tab;
-                    let raw = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
-                        ..Default::default()
-                    };
-                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
-                    out.textures_delta.clear();
-                    let max_x = max_clipped_x(&out);
-                    assert!(
-                        max_x <= w + 0.5,
-                        "tab {tab:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
-                    );
+                    run_check(&mut app, w, &format!("tab {tab:?}"));
                 }
+
+                // Send: Spending (Compose, Working, Ready collapsed/expanded) + Saving
+                app.tab = Tab::Send;
+                app.ecash.send_pocket = MoneyPocket::Spending;
+                app.ecash.send_in_flight = false;
+                app.ecash.last_sent_token = None;
+                run_check(&mut app, w, "send spending compose");
+
+                app.ecash.send_in_flight = true;
+                run_check(&mut app, w, "send spending working");
+                app.ecash.send_in_flight = false;
+
+                app.ecash.last_sent_token = Some(SendTokenResult {
+                    outgoing_id: "out_1".into(),
+                    fed_id: fed_id.clone(),
+                    token: "scashA1234567890abcdefghijklmnopqrstuvwxyz".into(),
+                    amount_grains: 1_000_000,
+                    fee_grains: 1,
+                    change_grains: 0,
+                    memo: "Coffee".into(),
+                    consolidated_swaps: 0,
+                });
+                app.ecash.send_show_code = false;
+                run_check(&mut app, w, "send spending ready");
+                app.ecash.send_show_code = true;
+                run_check(&mut app, w, "send spending ready expanded");
+                app.ecash.last_sent_token = None;
+                app.ecash.send_show_code = false;
+
+                app.ecash.send_pocket = MoneyPocket::Saving;
+                run_check(&mut app, w, "send saving");
+
+                // Receive: Spending (Paste/Scan, Working, Received) + Saving
+                app.tab = Tab::Receive;
+                app.ecash.receive_pocket = MoneyPocket::Spending;
+                app.ecash.receive_input.clear();
+                app.ecash.receive_in_flight = false;
+                app.ecash.last_received = None;
+                run_check(&mut app, w, "receive spending paste");
+
+                app.ecash.receive_in_flight = true;
+                run_check(&mut app, w, "receive spending working");
+                app.ecash.receive_in_flight = false;
+
+                app.ecash.last_received = Some(ReceivedPaymentSummary {
+                    amount_grains: 1_000_000,
+                    memo: "Coffee".into(),
+                    fed_name: "Scruple Testnet Mint".into(),
+                });
+                run_check(&mut app, w, "receive spending received");
+                app.ecash.last_received = None;
+
+                app.ecash.receive_pocket = MoneyPocket::Saving;
+                run_check(&mut app, w, "receive saving");
+
+                // Move Money (Tab::Transfer): Deposit, Withdraw (Options closed/open), Active Deposit, Completed
+                app.tab = Tab::Transfer;
+                app.ecash.active_deposit_quote_id = None;
+                app.ecash.active_withdrawal_quote_id = None;
+                app.ecash.last_completed_transfer = None;
+                app.ecash.transfer_dir = TransferDirection::Deposit;
+                run_check(&mut app, w, "transfer deposit compose");
+
+                app.ecash.transfer_dir = TransferDirection::Withdraw;
+                app.ecash.withdraw_options_open = false;
+                run_check(&mut app, w, "transfer withdraw compose");
+                app.ecash.withdraw_options_open = true;
+                run_check(&mut app, w, "transfer withdraw options open");
+                app.ecash.withdraw_options_open = false;
+
+                app.ecash.active_deposit_quote_id = Some("mq_test_1".into());
+                app.ecash.deposit_show_external = false;
+                run_check(&mut app, w, "transfer active deposit");
+                app.ecash.deposit_show_external = true;
+                run_check(&mut app, w, "transfer active deposit external");
+                app.ecash.active_deposit_quote_id = None;
+                app.ecash.deposit_show_external = false;
+
+                app.ecash.active_withdrawal_quote_id = Some("wd_test_1".into());
+                run_check(&mut app, w, "transfer active withdrawal");
+                app.ecash.active_withdrawal_quote_id = None;
+
+                app.ecash.last_completed_transfer = Some(CompletedTransferNotice {
+                    direction: TransferDirection::Deposit,
+                    amount_grains: 50_000_000,
+                });
+                run_check(&mut app, w, "transfer completed");
+                app.ecash.last_completed_transfer = None;
+
+                // Activity: All, Spending, Saving
+                app.tab = Tab::Activity;
+                for f in [
+                    ActivityPocketFilter::All,
+                    ActivityPocketFilter::Spending,
+                    ActivityPocketFilter::Saving,
+                ] {
+                    app.ecash.activity_filter = f;
+                    run_check(&mut app, w, &format!("activity {f:?}"));
+                }
+
+                // Mints: collapsed, expanded
+                app.tab = Tab::Mints;
+                app.ecash.expanded_mints.clear();
+                run_check(&mut app, w, "mints collapsed");
+                app.ecash.expanded_mints.insert(fed_id.clone());
+                run_check(&mut app, w, "mints expanded");
+                app.ecash.expanded_mints.clear();
 
                 app.tab = Tab::Node;
                 for sub in [
@@ -3081,17 +3503,7 @@ mod tests {
                     NodeSubView::Consensus,
                 ] {
                     app.node_sub_view = sub;
-                    let raw = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
-                        ..Default::default()
-                    };
-                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
-                    out.textures_delta.clear();
-                    let max_x = max_clipped_x(&out);
-                    assert!(
-                        max_x <= w + 0.5,
-                        "node subview {sub:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
-                    );
+                    run_check(&mut app, w, &format!("node {sub:?}"));
                 }
 
                 app.tab = Tab::Pool;
@@ -3109,41 +3521,1588 @@ mod tests {
                     };
                     for &share_mode in modes {
                         app.pool_chart_share_mode = share_mode;
-                        let raw = egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
-                            ..Default::default()
-                        };
-                        let mut out =
-                            ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
-                        out.textures_delta.clear();
-                        let max_x = max_clipped_x(&out);
-                        assert!(
-                            max_x <= w + 0.5,
-                            "pool subtab {sub:?} share_mode={share_mode} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
-                        );
+                        run_check(&mut app, w, &format!("pool {sub:?} share={share_mode}"));
                     }
                 }
 
                 app.tab = Tab::Visualizer;
                 for sub in [VisualizerView::NetworkPow, VisualizerView::Supply] {
                     app.visualizer_view = sub;
-                    let raw = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
-                        ..Default::default()
-                    };
-                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
-                    out.textures_delta.clear();
-                    let max_x = max_clipped_x(&out);
-                    assert!(
-                        max_x <= w + 0.5,
-                        "visualizer view {sub:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
-                    );
+                    run_check(&mut app, w, &format!("visualizer {sub:?}"));
                 }
             }
         }
 
         app.miner.running.store(false, Ordering::Relaxed);
         app.miner.pool_active.store(false, Ordering::Relaxed);
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    fn collect_painted_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn visit(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => acc.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            visit(&cs.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn mine_mature_devnet_utxos(app: &ScrupleApp, count: usize) -> Vec<(OutPoint, Utxo)> {
+        let addr_hash = {
+            let guard = app.active_wallet.lock().unwrap();
+            guard
+                .as_ref()
+                .expect("active wallet")
+                .wallet
+                .keys
+                .first()
+                .expect("wallet key 0")
+                .addr_hash()
+                .expect("addr hash")
+        };
+        let mut pow = RandomXEngine::new();
+        let blocks_needed = count + 2; // Devnet coinbase maturity = 2
+        let mut chain = app.ctx.chain.lock().unwrap();
+        for _ in 0..blocks_needed {
+            chain
+                .mine_one_block(addr_hash, &mut pow)
+                .expect("mine devnet block");
+        }
+        let tip = chain.height();
+        let maturity = chain.params.coinbase_maturity;
+        let mut mature: Vec<(OutPoint, Utxo)> = chain
+            .utxos_for_addresses(&[addr_hash])
+            .into_iter()
+            .filter(|(op, u)| !u.is_coinbase || tip.saturating_add(1) >= op.height + maturity)
+            .collect();
+        mature.sort_by_key(|(op, _)| *op);
+        assert!(
+            mature.len() >= count,
+            "expected at least {count} mature UTXOs, got {}",
+            mature.len()
+        );
+        mature
+    }
+
+    #[test]
+    fn deposit_payment_records_quote_and_address_and_navigates_to_overview() {
+        use crate::ecash::normalize_deposit_address;
+
+        let (mut app, tmp_dir) = make_headless_test_app("deposit_once", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 2);
+        let dep_hash: Hash32 = [0x5Au8; 32];
+        let dep_addr = format_address_bech32m(app.network, ADDR_VERSION_SQISIGN_L1, &dep_hash);
+        let fed_id = "aa".repeat(32);
+        let quote_id = "mq_once_1".to_string();
+
+        app.tab = Tab::Transfer;
+        app.ecash.active_deposit_quote_id = Some(quote_id.clone());
+        app.ecash.deposit_amount = "0.25".into();
+        app.ecash.deposit_show_external = true;
+
+        let broadcast = app.execute_deposit_l1_payment(
+            fed_id,
+            quote_id.clone(),
+            dep_addr.clone(),
+            ADDR_VERSION_SQISIGN_L1,
+            dep_hash,
+            vec![mature[0].clone()],
+            25_000_000,
+            MIN_RELAY_FEE_PER_BYTE,
+            &HashSet::new(),
+        );
+
+        assert!(broadcast, "first deposit payment should broadcast");
+        assert_eq!(
+            app.tab,
+            Tab::Overview,
+            "successful deposit payment must navigate back to Portfolio (Overview)"
+        );
+        assert!(
+            app.ecash.active_deposit_quote_id.is_none(),
+            "active_deposit_quote_id must be cleared after sending"
+        );
+        assert!(
+            app.ecash.deposit_amount.is_empty(),
+            "deposit_amount must be cleared after sending"
+        );
+        assert!(
+            !app.ecash.deposit_show_external,
+            "deposit_show_external must be reset after sending"
+        );
+        assert!(
+            !app.ecash.deposit_pay_in_flight,
+            "deposit_pay_in_flight must be cleared after returning"
+        );
+
+        let mp_txs = app.ctx.chain.lock().unwrap().mempool_txs();
+        assert_eq!(mp_txs.len(), 1, "exactly one L1 tx should be in mempool");
+        let txid_hex = hex::encode(mp_txs[0].txid());
+
+        assert_eq!(
+            app.ecash.paid_deposit_quotes.get(&quote_id),
+            Some(&txid_hex),
+            "quote_id must be recorded in paid_deposit_quotes"
+        );
+        assert_eq!(
+            app.ecash
+                .paid_deposit_addresses
+                .get(&normalize_deposit_address(&dep_addr)),
+            Some(&txid_hex),
+            "normalized deposit address must be recorded in paid_deposit_addresses"
+        );
+        let (is_err, toast_msg, _) = app.status_msg.as_ref().expect("status toast set");
+        assert!(!is_err, "expected success toast, got error: {toast_msg}");
+        assert!(
+            toast_msg.contains("Sent") && toast_msg.contains("Spending"),
+            "unexpected toast: {toast_msg}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn double_deposit_blocked_by_local_maps_and_persistent_l1_wallet_after_restart() {
+        use crate::ecash::normalize_deposit_address;
+
+        let (mut app, tmp_dir) = make_headless_test_app("double_deposit_guard", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 3);
+        let dep_hash: Hash32 = [0x7Bu8; 32];
+        let dep_addr = format_address_bech32m(app.network, ADDR_VERSION_SQISIGN_L1, &dep_hash);
+        let fed_id = "aa".repeat(32);
+        let quote_id = "mq_dup_1".to_string();
+
+        // 1) Initial payment broadcasts once using mature[0].
+        assert!(app.execute_deposit_l1_payment(
+            fed_id.clone(),
+            quote_id.clone(),
+            dep_addr.clone(),
+            ADDR_VERSION_SQISIGN_L1,
+            dep_hash,
+            vec![mature[0].clone()],
+            25_000_000,
+            MIN_RELAY_FEE_PER_BYTE,
+            &HashSet::new(),
+        ));
+        let first_txid = app
+            .ecash
+            .paid_deposit_quotes
+            .get(&quote_id)
+            .cloned()
+            .expect("first txid recorded");
+        assert_eq!(app.ctx.chain.lock().unwrap().mempool_txs().len(), 1);
+
+        // 2) Second attempt for the same quote_id (with a fresh UTXO) is blocked by local map.
+        app.tab = Tab::Transfer;
+        app.ecash.active_deposit_quote_id = Some(quote_id.clone());
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id.clone(),
+                quote_id.clone(),
+                dep_addr.clone(),
+                ADDR_VERSION_SQISIGN_L1,
+                dep_hash,
+                vec![mature[1].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "repeat send for same quote_id must be blocked"
+        );
+        assert_eq!(app.ctx.chain.lock().unwrap().mempool_txs().len(), 1);
+        assert_eq!(app.tab, Tab::Overview);
+        assert!(app.ecash.active_deposit_quote_id.is_none());
+        let (is_err, toast_msg, _) = app.status_msg.as_ref().expect("guard toast set");
+        assert!(!is_err);
+        assert!(
+            toast_msg.contains("Already sent to this deposit address"),
+            "unexpected guard toast: {toast_msg}"
+        );
+
+        // 3) Repeat attempt with different quote_id but same deposit address (mixed case) is blocked.
+        app.tab = Tab::Transfer;
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id.clone(),
+                "mq_other_id".into(),
+                dep_addr.to_ascii_uppercase(),
+                ADDR_VERSION_SQISIGN_L1,
+                dep_hash,
+                vec![mature[1].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "repeat send for same address under another quote_id must be blocked"
+        );
+        assert_eq!(app.ctx.chain.lock().unwrap().mempool_txs().len(), 1);
+
+        // 4) Simulate app restart: wipe in-memory quote/address maps AND test both `pending_tx_raw`
+        //    and `tx_history` detection independently (after mining a block so mempool is empty!).
+        {
+            let mut pow = RandomXEngine::new();
+            let miner_hash = [0x11u8; 32];
+            app.ctx
+                .chain
+                .lock()
+                .unwrap()
+                .mine_one_block(miner_hash, &mut pow)
+                .expect("mine block confirming first deposit");
+        }
+        assert!(
+            app.ctx.chain.lock().unwrap().mempool_txs().is_empty(),
+            "mempool should now be empty after confirmation"
+        );
+
+        app.ecash.paid_deposit_quotes.clear();
+        app.ecash.paid_deposit_addresses.clear();
+
+        // 4a) Check detection via `pending_tx_raw` alone (temporarily empty `tx_history`).
+        let saved_history = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            assert!(!aw.wallet.pending_tx_raw.is_empty());
+            std::mem::take(&mut aw.wallet.tx_history)
+        };
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(&dep_addr),
+            Some(first_txid.clone()),
+            "must detect existing payment via decoded pending_tx_raw outputs"
+        );
+
+        // 4b) Restore `tx_history` and clear `pending_tx_raw` (as after reconciliation/confirmation).
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            aw.wallet.tx_history = saved_history;
+            aw.wallet.pending_tx_raw.clear();
+        }
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(&dep_addr),
+            Some(first_txid.clone()),
+            "must detect existing payment via persisted tx_history (legacy xsl1:<hex> vs bech32m)"
+        );
+
+        // 4c) Executing deposit again after restart must still refuse to broadcast a second tx!
+        app.tab = Tab::Transfer;
+        app.ecash.active_deposit_quote_id = Some(quote_id.clone());
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id.clone(),
+                quote_id.clone(),
+                dep_addr.clone(),
+                ADDR_VERSION_SQISIGN_L1,
+                dep_hash,
+                vec![mature[1].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "post-restart repeat send must be blocked via persistent L1 tx_history"
+        );
+        assert!(
+            app.ctx.chain.lock().unwrap().mempool_txs().is_empty(),
+            "no second tx may enter mempool"
+        );
+        assert_eq!(app.tab, Tab::Overview);
+        assert_eq!(
+            app.ecash.paid_deposit_quotes.get(&quote_id),
+            Some(&first_txid),
+            "guard must backfill paid_deposit_quotes"
+        );
+        assert_eq!(
+            app.ecash
+                .paid_deposit_addresses
+                .get(&normalize_deposit_address(&dep_addr)),
+            Some(&first_txid),
+            "guard must backfill paid_deposit_addresses"
+        );
+
+        // 5) Rapid double-click / in-flight guard blocks concurrent re-entry even on a fresh address.
+        let fresh_hash: Hash32 = [0x8Cu8; 32];
+        let fresh_addr = format_address_bech32m(app.network, ADDR_VERSION_SQISIGN_L1, &fresh_hash);
+        app.ecash.deposit_pay_in_flight = true;
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id,
+                "mq_fresh_inflight".into(),
+                fresh_addr,
+                ADDR_VERSION_SQISIGN_L1,
+                fresh_hash,
+                vec![mature[2].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "in-flight click guard must prevent duplicate entry"
+        );
+        app.ecash.deposit_pay_in_flight = false;
+        assert!(app.ctx.chain.lock().unwrap().mempool_txs().is_empty());
+
+        // 6) Wallet close/switch clears local tracking maps.
+        app.ecash.close_and_zeroize();
+        assert!(app.ecash.paid_deposit_quotes.is_empty());
+        assert!(app.ecash.paid_deposit_addresses.is_empty());
+        assert!(!app.ecash.deposit_pay_in_flight);
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn active_deposit_card_hides_confirm_button_once_paid_even_while_unpaid() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::crypto::format_address;
+        use scruple::ecash::MintQuoteState;
+        use scruple::wallet::{TxDirection, TxHistoryEntry};
+
+        let (mut app, tmp_dir) = make_headless_test_app("deposit_card_paid_ui", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 1);
+
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let dep_hash: Hash32 = [0x42u8; 32];
+        let dep_addr = format_address_bech32m(app.network, ADDR_VERSION_SQISIGN_L1, &dep_hash);
+        ecash_snap.pending_deposits[0].address = dep_addr.clone();
+        ecash_snap.pending_deposits[0].state = MintQuoteState::Unpaid;
+        ecash_snap.pending_deposits[0].l1_txid = None;
+        let quote_id = ecash_snap.pending_deposits[0].quote_id.clone();
+
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.ecash.active_deposit_quote_id = Some(quote_id.clone());
+        app.tab = Tab::Transfer;
+
+        let mut snap = make_rich_ui_snapshot();
+        snap.mature_utxos = mature;
+
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        // 1) Before paying: shows "Confirm & Send from Saving" and disclosure without tofu glyphs.
+        let before = render_texts(&mut app);
+        assert!(
+            before.iter().any(|t| t == "Confirm & Send from Saving"),
+            "unpaid deposit card should show Confirm & Send from Saving button"
+        );
+        assert!(
+            before
+                .iter()
+                .any(|t| t == "Or deposit from an external wallet"),
+            "disclosure label should render cleanly without Unicode triangle prefix"
+        );
+        assert!(
+            before.iter().all(|t| !t.contains(['▸', '▾', '▶', '▼'])),
+            "no unsupported Unicode triangle glyphs may be painted"
+        );
+
+        // 2) Once paid locally (even while mint still reports MintQuoteState::Unpaid):
+        //    Confirm button MUST NOT appear; calm confirming state + txid link MUST appear.
+        let fake_txid = "cc".repeat(32);
+        app.ecash
+            .record_paid_deposit(&quote_id, &dep_addr, &fake_txid);
+        let after_local = render_texts(&mut app);
+        assert!(
+            !after_local
+                .iter()
+                .any(|t| t.contains("Confirm & Send from Saving")),
+            "paid deposit card must NEVER render Confirm & Send from Saving while Unpaid"
+        );
+        assert!(
+            after_local
+                .iter()
+                .any(|t| t.contains("Payment sent — confirming on blockchain")),
+            "paid deposit card must show confirming progress state"
+        );
+        assert!(
+            after_local.iter().any(|t| t.contains("View transaction")),
+            "paid deposit card must show explorer link for broadcast txid"
+        );
+
+        // 3) Simulate restart: clear in-memory maps and rely solely on L1 wallet tx_history!
+        app.ecash.paid_deposit_quotes.clear();
+        app.ecash.paid_deposit_addresses.clear();
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            aw.wallet.tx_history.push(TxHistoryEntry {
+                txid_hex: fake_txid.clone(),
+                direction: TxDirection::Sent,
+                recipient_address: format_address(ADDR_VERSION_SQISIGN_L1, &dep_hash),
+                amount: 100_000_000,
+                fee: 500,
+                timestamp: 1_700_000_000,
+                confirmed: false,
+                spent_outpoints: Vec::new(),
+            });
+        }
+        // 3a) Unconfirmed tx absent from mempool & chain_history -> not in local mempool:
+        //     still hides Confirm & Send, shows "Not in local mempool" + "Abandon & Unlock",
+        //     and does NOT show a misleading 404 "View transaction" link or false "Not broadcast (offline)".
+        let after_restart_orphaned = render_texts(&mut app);
+        assert!(
+            !after_restart_orphaned
+                .iter()
+                .any(|t| t.contains("Confirm & Send from Saving")),
+            "post-restart mempool-absent deposit card must NEVER render Confirm & Send from Saving"
+        );
+        assert!(
+            after_restart_orphaned
+                .iter()
+                .any(|t| t.contains("Not in local mempool")),
+            "post-restart mempool-absent deposit card must show Not in local mempool status"
+        );
+        assert!(
+            !after_restart_orphaned
+                .iter()
+                .any(|t| t.contains("Not broadcast")),
+            "post-restart mempool-absent deposit card must NOT falsely claim Not broadcast"
+        );
+        assert!(
+            after_restart_orphaned
+                .iter()
+                .any(|t| t == "Abandon & Unlock"),
+            "post-restart orphaned deposit card must show Abandon & Unlock action"
+        );
+        assert!(
+            !after_restart_orphaned
+                .iter()
+                .any(|t| t.contains("View transaction")),
+            "post-restart orphaned deposit card must NOT render a 404 View transaction link"
+        );
+
+        // 3b) Confirmed tx in tx_history (live post-restart while mint hasn't synced yet):
+        //     hides Confirm & Send, shows confirming progress state + View transaction link.
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            aw.wallet.tx_history[0].confirmed = true;
+        }
+        let after_restart = render_texts(&mut app);
+        assert!(
+            !after_restart
+                .iter()
+                .any(|t| t.contains("Confirm & Send from Saving")),
+            "post-restart paid deposit card must NEVER render Confirm & Send from Saving"
+        );
+        assert!(
+            after_restart
+                .iter()
+                .any(|t| t.contains("Payment sent — confirming on blockchain")),
+            "post-restart paid deposit card must show confirming progress state"
+        );
+        assert!(
+            after_restart.iter().any(|t| t.contains("View transaction")),
+            "post-restart paid deposit card must show explorer link for tx_history txid"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn inflight_transfers_have_no_view_button_and_show_explorer_links() {
+        use crate::ecash::ActivityPocketFilter;
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{
+            MeltState, MintQuoteState, PendingDepositView, PendingWithdrawalView,
+        };
+
+        let (mut app, tmp_dir) = make_headless_test_app("inflight_no_view", Tab::Activity);
+        app.network = Network::Testnet;
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let fed_id = ecash_snap.federations[0].federation_id.clone();
+
+        let dep_local_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &[0x11u8; 32],
+        );
+        let dep_mempool_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &[0x22u8; 32],
+        );
+        let dep_paid_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &[0x33u8; 32],
+        );
+        let dep_ext_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &[0x44u8; 32],
+        );
+
+        ecash_snap.pending_deposits = vec![
+            // 1) Paid locally while mint still says Unpaid -> Confirming (0/1) + Explorer link
+            PendingDepositView {
+                fed_id: fed_id.clone(),
+                quote_id: "mq_local_paid".into(),
+                address: dep_local_addr.clone(),
+                amount_grains: 25_000_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 1,
+                state: MintQuoteState::Unpaid,
+                expiry_unix: 1_800_000_000,
+                monitor_until_unix: 1_800_000_000,
+                l1_txid: None,
+                additional_quote_ids: Vec::new(),
+            },
+            // 2) SeenMempool -> Confirming (0/2) + Explorer link
+            PendingDepositView {
+                fed_id: fed_id.clone(),
+                quote_id: "mq_mempool".into(),
+                address: dep_mempool_addr,
+                amount_grains: 50_000_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 2,
+                state: MintQuoteState::SeenMempool,
+                expiry_unix: 1_800_000_000,
+                monitor_until_unix: 1_800_000_000,
+                l1_txid: Some("aa".repeat(32)),
+                additional_quote_ids: Vec::new(),
+            },
+            // 3) Paid -> Adding to Spending… + Claim + Explorer link
+            PendingDepositView {
+                fed_id: fed_id.clone(),
+                quote_id: "mq_paid".into(),
+                address: dep_paid_addr,
+                amount_grains: 75_000_000,
+                credited_grains: 75_000_000,
+                confirmations: 1,
+                required_confirmations: 1,
+                state: MintQuoteState::Paid,
+                expiry_unix: 1_800_000_000,
+                monitor_until_unix: 1_800_000_000,
+                l1_txid: Some("bb".repeat(32)),
+                additional_quote_ids: Vec::new(),
+            },
+            // 4) Unfunded external deposit -> Awaiting external deposit + Copy Address + Dismiss
+            PendingDepositView {
+                fed_id: fed_id.clone(),
+                quote_id: "mq_external".into(),
+                address: dep_ext_addr,
+                amount_grains: 10_000_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 1,
+                state: MintQuoteState::Unpaid,
+                expiry_unix: 1_800_000_000,
+                monitor_until_unix: 1_800_000_000,
+                l1_txid: None,
+                additional_quote_ids: Vec::new(),
+            },
+        ];
+        ecash_snap.pending_withdrawals = vec![PendingWithdrawalView {
+            fed_id,
+            quote_id: "wd_broadcast".into(),
+            request_id: "req_b".into(),
+            target_address: format_address_bech32m(
+                Network::Testnet,
+                ADDR_VERSION_SQISIGN_L1,
+                &[0x55u8; 32],
+            ),
+            amount_grains: 40_000_000,
+            fee_reserve_grains: 25_000,
+            pending_change_grains: 15_000_000,
+            state: MeltState::Broadcast,
+            l1_txid: Some("cc".repeat(32)),
+            confirmations: 0,
+            required_confirmations: 1,
+        }];
+
+        let local_txid = "dd".repeat(32);
+        app.ecash
+            .record_paid_deposit("mq_local_paid", &dep_local_addr, &local_txid);
+        app.ecash.ready = true;
+        app.ecash.busy_label = None;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.ecash.active_deposit_quote_id = None;
+        app.ecash.active_withdrawal_quote_id = None;
+
+        let snap = make_rich_ui_snapshot();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        for (tab, label) in [(Tab::Activity, "Activity"), (Tab::Transfer, "Move Money")] {
+            app.tab = tab;
+            app.ecash.activity_filter = ActivityPocketFilter::All;
+            let texts = render_texts(&mut app);
+
+            assert!(
+                texts.iter().all(|t| t != "View"),
+                "{label} must NEVER render a View button on in-progress transfers; got: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("Confirm & Send from Saving")),
+                "{label} must NOT open Confirm & Send from Saving when no new quote is active"
+            );
+            let explorer_count = texts.iter().filter(|t| t.as_str() == "Explorer").count();
+            assert_eq!(
+                explorer_count, 4,
+                "{label} should render Explorer links for all 4 transfers with known txids (local paid, mempool, paid, broadcast withdrawal); got {explorer_count}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Confirming (0/1)")),
+                "{label} should show Confirming (0/1) for locally paid deposit"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Confirming (0/2)")),
+                "{label} should show Confirming (0/2) for SeenMempool deposit"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Adding to Spending")),
+                "{label} should show Adding to Spending for Paid deposit"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Claim"),
+                "{label} should show subtle Claim button for Paid deposit when not busy"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Awaiting external deposit")),
+                "{label} should show Awaiting external deposit for unfunded Unpaid deposit"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Copy Address") && texts.iter().any(|t| t == "Dismiss"),
+                "{label} should show Copy Address and Dismiss for unfunded Unpaid deposit"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("change returning")),
+                "{label} should show returning-change note on withdrawal"
+            );
+            assert!(
+                texts.iter().all(|t| !t.contains(['▸', '▾', '▶', '▼'])),
+                "{label} must not paint unsupported Unicode triangle glyphs"
+            );
+        }
+
+        // Verify subtle Claim button is hidden when busy.
+        app.tab = Tab::Activity;
+        app.ecash.busy_label = Some("Syncing…".into());
+        let busy_texts = render_texts(&mut app);
+        assert!(
+            busy_texts.iter().all(|t| t != "Claim"),
+            "Claim button must be hidden while busy"
+        );
+        app.ecash.busy_label = None;
+
+        // Verify Testnet explorer URL helper targets explorer.scruple.money/testnet/tx/<txid>
+        assert_eq!(
+            crate::explorer::tx_url(Network::Testnet, &local_txid),
+            format!("https://explorer.scruple.money/testnet/tx/{local_txid}")
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn cancel_unpaid_deposit_hides_from_inflight_and_portfolio_pending_and_unhides_when_funded() {
+        use crate::ecash::ActivityPocketFilter;
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{MintQuoteState, PendingDepositView};
+
+        let (mut app, tmp_dir) = make_headless_test_app("cancel_unpaid_quote", Tab::Overview);
+        app.network = Network::Testnet;
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        // Remove attention-grabbing flags & withdrawals so Portfolio Spending card shows clean pending state.
+        ecash_snap.federations.truncate(1);
+        ecash_snap.federations[0].retired_note_count = 0;
+        ecash_snap.federations[0].retired_tree_count = 0;
+        ecash_snap.federations[0].retired_grains = 0;
+        ecash_snap.federations[0].pending_change_grains = 0;
+        ecash_snap.federations[0].pending_withdrawal_grains = 0;
+        ecash_snap.total_pending_change_grains = 0;
+        ecash_snap.total_pending_withdrawal_grains = 0;
+        ecash_snap.total_pending_melt_grains = 0;
+        ecash_snap.total_pending_deposit_grains = 25_000_000;
+        ecash_snap.pending_withdrawals.clear();
+        ecash_snap.outgoing_tokens.clear();
+
+        let dep = PendingDepositView {
+            fed_id: ecash_snap.federations[0].federation_id.clone(),
+            quote_id: "mq_cancel_me".into(),
+            address: format_address_bech32m(
+                Network::Testnet,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                &[0x66u8; 32],
+            ),
+            amount_grains: 25_000_000,
+            credited_grains: 0,
+            confirmations: 0,
+            required_confirmations: 1,
+            state: MintQuoteState::Unpaid,
+            expiry_unix: 1_800_000_000,
+            monitor_until_unix: 1_800_000_000,
+            l1_txid: None,
+            additional_quote_ids: Vec::new(),
+        };
+        ecash_snap.pending_deposits = vec![dep.clone()];
+
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap.clone());
+        app.ecash.active_deposit_quote_id = Some(dep.quote_id.clone());
+
+        let snap = make_rich_ui_snapshot();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        // 1) Unfunded Unpaid quote must NEVER be counted as pending on Portfolio.
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 0);
+        app.tab = Tab::Overview;
+        let overview_before = render_texts(&mut app);
+        assert!(
+            !overview_before
+                .iter()
+                .any(|t| t.contains("0.25 XSL pending")),
+            "Portfolio Spending card must not count unfunded Unpaid quote as pending"
+        );
+
+        // 2) Cancel the unpaid quote: immediately disappears from Move Money, Activity, and sidebar.
+        app.cancel_unpaid_deposit_quote(&dep, Some(&snap));
+        assert!(app.ecash.active_deposit_quote_id.is_none());
+        assert!(app.ecash.dismissed_unpaid_quotes.contains(&dep.quote_id));
+        assert_eq!(app.visible_inflight_transfer_count(Some(&snap)), 0);
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 0);
+
+        app.tab = Tab::Transfer;
+        let transfer_after_cancel = render_texts(&mut app);
+        assert!(
+            transfer_after_cancel
+                .iter()
+                .any(|t| t == "Move to Spending"),
+            "Move Money should return to clean compose card after Cancel"
+        );
+        assert!(
+            !transfer_after_cancel
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("In-progress transfers")),
+            "Cancelled unpaid quote must vanish from Move Money IN-PROGRESS TRANSFERS"
+        );
+
+        app.tab = Tab::Activity;
+        app.ecash.activity_filter = ActivityPocketFilter::All;
+        let activity_after_cancel = render_texts(&mut app);
+        assert!(
+            !activity_after_cancel
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("In-progress transfers")),
+            "Cancelled unpaid quote must vanish from Activity"
+        );
+
+        // 3) If the mint later observes payment (SeenMempool), apply_snapshot un-hides it!
+        let mut seen_snap = ecash_snap.clone();
+        seen_snap.pending_deposits[0].state = MintQuoteState::SeenMempool;
+        seen_snap.pending_deposits[0].l1_txid = Some("ee".repeat(32));
+        app.ecash.apply_snapshot(seen_snap, HashMap::new());
+        assert!(
+            !app.ecash.dismissed_unpaid_quotes.contains(&dep.quote_id),
+            "apply_snapshot must remove quote_id from dismissed_unpaid_quotes on SeenMempool"
+        );
+        assert_eq!(app.visible_inflight_transfer_count(Some(&snap)), 1);
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 25_000_000);
+
+        app.tab = Tab::Overview;
+        let overview_funded = render_texts(&mut app);
+        assert!(
+            overview_funded
+                .iter()
+                .any(|t| t.contains("0.25 XSL pending")),
+            "Portfolio Spending card must show pending balance once funded (SeenMempool)"
+        );
+
+        // 4) Re-dismiss and verify transition directly to Paid also un-hides it!
+        app.ecash
+            .dismissed_unpaid_quotes
+            .insert(dep.quote_id.clone());
+        let mut paid_snap = ecash_snap;
+        paid_snap.pending_deposits[0].state = MintQuoteState::Paid;
+        paid_snap.pending_deposits[0].l1_txid = Some("ff".repeat(32));
+        app.ecash.apply_snapshot(paid_snap, HashMap::new());
+        assert!(
+            !app.ecash.dismissed_unpaid_quotes.contains(&dep.quote_id),
+            "apply_snapshot must remove quote_id from dismissed_unpaid_quotes on Paid"
+        );
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 25_000_000);
+
+        // 5) Wallet switch/close clears dismissed_unpaid_quotes.
+        app.ecash
+            .dismissed_unpaid_quotes
+            .insert("stale_quote".into());
+        app.ecash.close_and_zeroize();
+        assert!(app.ecash.dismissed_unpaid_quotes.is_empty());
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn find_existing_l1_payment_matches_real_v2_txsl1z_multisig_deposit_address() {
+        use crate::snapshot::classify_tx_for_wallet;
+        use scruple::crypto::{format_address, parse_address_for_network};
+        use scruple::types::Output;
+        use scruple::wallet::{TxDirection, TxHistoryEntry};
+
+        // Real Testnet v2 multisig Bech32m deposit address from testmint.scruple.money.
+        const REAL_V2_MINT_ADDR: &str =
+            "txsl1zv7gk9a65qp4e56u5nzs557fppwtlzhe2jads8h04t4hxq2h5synstfvexy";
+
+        let (v2_ver, v2_hash, is_legacy) =
+            parse_address_for_network(REAL_V2_MINT_ADDR, Network::Testnet)
+                .expect("real testmint v2 txsl1z address must parse on Testnet");
+        assert_eq!(v2_ver, ADDR_VERSION_MULTISIG_SQISIGN_L1);
+        assert!(!is_legacy);
+
+        let (mut app, tmp_dir) = make_headless_test_app("v2_txsl1z_match", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 2);
+
+        let fed_id = "aa".repeat(32);
+        let quote_id = "mq_v2_multisig".to_string();
+
+        // Broadcast a real L1 transaction paying the v2 multisig address on local Devnet
+        // (0 peers allowed on Devnet), then switch app.network to Testnet to verify all
+        // Testnet `txsl1z...` lookup sources.
+        assert!(app.execute_deposit_l1_payment(
+            fed_id,
+            quote_id.clone(),
+            REAL_V2_MINT_ADDR.to_string(),
+            v2_ver,
+            v2_hash,
+            vec![mature[0].clone()],
+            25_000_000,
+            MIN_RELAY_FEE_PER_BYTE,
+            &HashSet::new(),
+        ));
+        app.network = Network::Testnet;
+
+        let mp_txs = app.ctx.chain.lock().unwrap().mempool_txs();
+        assert_eq!(mp_txs.len(), 1);
+        let real_tx = mp_txs[0].clone();
+        assert!(
+            real_tx
+                .outputs
+                .iter()
+                .any(|o| o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    && o.addr_hash == v2_hash),
+            "broadcast tx must contain a v2 multisig output for the mint deposit address"
+        );
+        let txid_hex = hex::encode(real_tx.txid());
+
+        // 1) Source 1: paid_deposit_addresses (both Bech32m txsl1z... and legacy xsl2:...)
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex.clone()),
+            "must match v2 txsl1z... via paid_deposit_addresses"
+        );
+        let legacy_v2 = format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &v2_hash);
+        assert!(legacy_v2.starts_with("xsl2:"));
+        app.ecash.paid_deposit_addresses.clear();
+        app.ecash
+            .record_paid_deposit("other", &legacy_v2, &txid_hex);
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex.clone()),
+            "must match v2 txsl1z... when paid_deposit_addresses holds legacy xsl2:<hex>"
+        );
+
+        // Stop the background snapshot worker so we can isolate each lookup source deterministically
+        // without the worker re-populating `UiSnapshot.chain_history` underneath us.
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        app.snapshot.lock().unwrap().chain_history.clear();
+
+        // Save wallet state and confirm tx on-chain so we can isolate each source independently.
+        let (saved_pending_raw, saved_history, owned_hashes) = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            let owned: HashSet<Hash32> = aw
+                .wallet
+                .keys
+                .iter()
+                .filter_map(|k| k.addr_hash().ok())
+                .collect();
+            let raw = std::mem::take(&mut aw.wallet.pending_tx_raw);
+            let hist = std::mem::take(&mut aw.wallet.tx_history);
+            (raw, hist, owned)
+        };
+        app.ecash.paid_deposit_quotes.clear();
+        app.ecash.paid_deposit_addresses.clear();
+
+        // 2) Source 4: Local node mempool ONLY (wallet maps + history + pending_tx_raw all empty).
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex.clone()),
+            "must match v2 txsl1z... via local node mempool"
+        );
+
+        // Mine a block so mempool is now empty.
+        {
+            let mut pow = RandomXEngine::new();
+            app.ctx
+                .chain
+                .lock()
+                .unwrap()
+                .mine_one_block([0x99u8; 32], &mut pow)
+                .expect("mine confirming block");
+        }
+        assert!(app.ctx.chain.lock().unwrap().mempool_txs().is_empty());
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            None,
+            "with all sources cleared, lookup must return None"
+        );
+
+        // 3) Source 2: pending_tx_raw ONLY.
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            guard.as_mut().unwrap().wallet.pending_tx_raw = saved_pending_raw;
+        }
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex.clone()),
+            "must match v2 txsl1z... via decoded pending_tx_raw outputs"
+        );
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            guard.as_mut().unwrap().wallet.pending_tx_raw.clear();
+        }
+
+        // 4) Source 3: tx_history ONLY (stored as legacy xsl2:<hex> by Wallet::record_pending_tx_to).
+        assert!(
+            saved_history
+                .iter()
+                .any(|e| e.recipient_address == legacy_v2),
+            "Wallet::record_pending_tx_to should persist v2 recipient as xsl2:<hex>"
+        );
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            guard.as_mut().unwrap().wallet.tx_history = saved_history;
+        }
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex.clone()),
+            "must match v2 txsl1z... via persisted tx_history (xsl2:<hex>)"
+        );
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            guard.as_mut().unwrap().wallet.tx_history.clear();
+        }
+
+        // 5) Source 5: UiSnapshot.chain_history ONLY (as produced by classify_tx_for_wallet).
+        let spent_out = mature[0].1.output.clone();
+        let chain_row = classify_tx_for_wallet(
+            &real_tx,
+            |_idx, _op| Some(spent_out.clone()),
+            Some(10),
+            1_700_000_000,
+            10,
+            None,
+            &owned_hashes,
+        )
+        .expect("classify_tx_for_wallet must classify v2 deposit tx");
+        assert_eq!(chain_row.kind, crate::snapshot::HistoryKind::Sent);
+        assert_eq!(chain_row.counterparty, legacy_v2);
+        {
+            let mut snap = app.snapshot.lock().unwrap();
+            snap.chain_history = vec![chain_row];
+        }
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            Some(txid_hex),
+            "must match v2 txsl1z... via UiSnapshot.chain_history"
+        );
+        app.snapshot.lock().unwrap().chain_history.clear();
+
+        // 6) Version safety: a v1 (xsl1:) payment to the SAME 32-byte hash must NOT falsely match v2 txsl1z...!
+        let wrong_ver_txid = "ab".repeat(32);
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            aw.wallet.tx_history.push(TxHistoryEntry {
+                txid_hex: wrong_ver_txid.clone(),
+                direction: TxDirection::Sent,
+                recipient_address: format_address(ADDR_VERSION_SQISIGN_L1, &v2_hash),
+                amount: 25_000_000,
+                fee: 500,
+                timestamp: 1_700_000_000,
+                confirmed: false,
+                spent_outpoints: Vec::new(),
+            });
+            let v1_tx = scruple::types::Transaction {
+                coinbase_height: None,
+                inputs: Vec::new(),
+                outputs: vec![Output::new_v1(v2_hash, 25_000_000)],
+                auth: Vec::new(),
+            };
+            aw.wallet
+                .pending_tx_raw
+                .insert(wrong_ver_txid, hex::encode(v1_tx.to_bytes()));
+        }
+        assert_eq!(
+            app.find_existing_l1_payment_to_address(REAL_V2_MINT_ADDR),
+            None,
+            "v1 output with same 32-byte hash must NOT falsely match v2 txsl1z... multisig address"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn testnet_deposit_payment_refused_with_zero_peers_while_devnet_allowed() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::MintQuoteState;
+
+        let (mut app, tmp_dir) = make_headless_test_app("zero_peer_deposit_guard", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 1);
+        assert_eq!(
+            app.ctx.connected_peer_count(),
+            0,
+            "headless test node starts with 0 connected peers"
+        );
+
+        let dep_hash: Hash32 = [0x91u8; 32];
+        let testnet_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &dep_hash,
+        );
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        ecash_snap.pending_deposits[0].address = testnet_addr.clone();
+        ecash_snap.pending_deposits[0].state = MintQuoteState::Unpaid;
+        ecash_snap.pending_deposits[0].l1_txid = None;
+        let fed_id = ecash_snap.pending_deposits[0].fed_id.clone();
+        let quote_id = ecash_snap.pending_deposits[0].quote_id.clone();
+
+        app.network = Network::Testnet;
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.ecash.active_deposit_quote_id = Some(quote_id.clone());
+        app.tab = Tab::Transfer;
+
+        // 1) Confirmation card on Testnet with 0 peers displays calm inline warning.
+        let mut snap = make_rich_ui_snapshot();
+        snap.peer_infos.clear();
+        snap.mature_utxos = mature.clone();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+        out.textures_delta.clear();
+        let texts = collect_painted_texts(&out);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("0 connected peers") && t.contains("wait for peers")),
+            "Testnet confirmation card with 0 peers must show offline warning; got: {texts:?}"
+        );
+
+        // 2) Testnet execution guard refuses to build/lock/broadcast with 0 peers.
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id.clone(),
+                quote_id.clone(),
+                testnet_addr.clone(),
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                dep_hash,
+                vec![mature[0].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "Testnet deposit payment must be refused when connected_peers == 0"
+        );
+        assert!(app.ctx.chain.lock().unwrap().mempool_txs().is_empty());
+        {
+            let guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_ref().unwrap();
+            assert!(aw.wallet.pending_spent.is_empty());
+            assert!(aw.wallet.tx_history.is_empty());
+        }
+        let (is_err, msg, _) = app.status_msg.as_ref().expect("error toast must be set");
+        assert!(*is_err);
+        assert!(msg.contains("0 connected peers"), "unexpected toast: {msg}");
+
+        // 3) Mainnet is also blocked when connected_peers == 0.
+        app.network = Network::Mainnet;
+        assert!(
+            !app.execute_deposit_l1_payment(
+                fed_id.clone(),
+                quote_id.clone(),
+                testnet_addr,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                dep_hash,
+                vec![mature[0].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "Mainnet deposit payment must be refused when connected_peers == 0"
+        );
+        assert!(app.ctx.chain.lock().unwrap().mempool_txs().is_empty());
+
+        // 4) Local single-node Devnet remains allowed with 0 peers.
+        app.network = Network::Devnet;
+        let devnet_addr =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_MULTISIG_SQISIGN_L1, &dep_hash);
+        assert!(
+            app.execute_deposit_l1_payment(
+                fed_id,
+                quote_id,
+                devnet_addr,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                dep_hash,
+                vec![mature[0].clone()],
+                25_000_000,
+                MIN_RELAY_FEE_PER_BYTE,
+                &HashSet::new(),
+            ),
+            "Devnet deposit payment must still work with 0 peers"
+        );
+        assert_eq!(app.ctx.chain.lock().unwrap().mempool_txs().len(), 1);
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn orphaned_local_deposit_shows_not_broadcast_and_abandon_unlock_clears_duplicates() {
+        use crate::ecash::ActivityPocketFilter;
+        use crate::ecash_view::DepositL1PaymentState;
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{MintQuoteState, PendingDepositView};
+
+        let (mut app, tmp_dir) = make_headless_test_app("orphaned_deposit_recovery", Tab::Transfer);
+        let mature = mine_mature_devnet_utxos(&app, 2);
+
+        // Stop background snapshot worker so our synthetic snapshot stays deterministic.
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+
+        let dep_hash: Hash32 = [0x77u8; 32];
+        let dep_addr = format_address_bech32m(
+            Network::Testnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &dep_hash,
+        );
+
+        // Build and persist TWO duplicate unbroadcast local txs paying `dep_addr`
+        // (spending mature[0] and mature[1]), WITHOUT adding either to mempool or chain_history.
+        let (tx1_id, tx2_id, wallet_path) = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            let (tx1, p1) = aw
+                .wallet
+                .build_and_sign_tx_coin_control(
+                    &[mature[0].clone()],
+                    ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                    dep_hash,
+                    Some(25_000_000),
+                    MIN_RELAY_FEE_PER_BYTE,
+                    None,
+                    |_| false,
+                )
+                .expect("build orphaned tx1");
+            aw.wallet.record_pending_tx_to(
+                &tx1,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                dep_hash,
+                p1.send_amount,
+                p1.fee,
+            );
+            let (tx2, p2) = aw
+                .wallet
+                .build_and_sign_tx_coin_control(
+                    &[mature[1].clone()],
+                    ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                    dep_hash,
+                    Some(25_000_000),
+                    MIN_RELAY_FEE_PER_BYTE,
+                    None,
+                    |_| false,
+                )
+                .expect("build orphaned tx2");
+            aw.wallet.record_pending_tx_to(
+                &tx2,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                dep_hash,
+                p2.send_amount,
+                p2.fee,
+            );
+            aw.save_locked().expect("save wallet with duplicate ghosts");
+            assert_eq!(aw.wallet.pending_spent.len(), 2);
+            assert_eq!(aw.wallet.pending_tx_raw.len(), 2);
+            (
+                hex::encode(tx1.txid()),
+                hex::encode(tx2.txid()),
+                aw.path.clone(),
+            )
+        };
+        assert!(app.ctx.chain.lock().unwrap().mempool_txs().is_empty());
+
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        ecash_snap.federations.truncate(1);
+        ecash_snap.federations[0].retired_note_count = 0;
+        ecash_snap.federations[0].pending_change_grains = 0;
+        ecash_snap.federations[0].pending_withdrawal_grains = 0;
+        ecash_snap.total_pending_change_grains = 0;
+        ecash_snap.total_pending_withdrawal_grains = 0;
+        ecash_snap.total_pending_deposit_grains = 25_000_000;
+        ecash_snap.pending_withdrawals.clear();
+        ecash_snap.outgoing_tokens.clear();
+
+        let orphaned_dep = PendingDepositView {
+            fed_id: ecash_snap.federations[0].federation_id.clone(),
+            quote_id: "mq_orphaned_37".into(),
+            address: dep_addr.clone(),
+            amount_grains: 25_000_000,
+            credited_grains: 0,
+            confirmations: 0,
+            required_confirmations: 1,
+            state: MintQuoteState::Unpaid,
+            expiry_unix: 1_700_000_000, // expired
+            monitor_until_unix: 1_900_000_000,
+            l1_txid: None,
+            additional_quote_ids: Vec::new(),
+        };
+        let expired_unpaid_dep = PendingDepositView {
+            fed_id: ecash_snap.federations[0].federation_id.clone(),
+            quote_id: "mq_expired_unfunded".into(),
+            address: format_address_bech32m(
+                Network::Testnet,
+                ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                &[0x88u8; 32],
+            ),
+            amount_grains: 10_000_000,
+            credited_grains: 0,
+            confirmations: 0,
+            required_confirmations: 1,
+            state: MintQuoteState::Unpaid,
+            expiry_unix: 1_700_000_000, // expired
+            monitor_until_unix: 1_900_000_000,
+            l1_txid: None,
+            additional_quote_ids: Vec::new(),
+        };
+        ecash_snap.pending_deposits = vec![orphaned_dep.clone(), expired_unpaid_dep.clone()];
+
+        app.network = Network::Testnet;
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.ecash.active_deposit_quote_id = None;
+        app.ecash.active_withdrawal_quote_id = None;
+
+        let mut snap = make_rich_ui_snapshot();
+        snap.chain_history.clear();
+
+        // 1) Classifier detects BOTH duplicate orphaned local txs.
+        match app.classify_deposit_l1_payment(&orphaned_dep, Some(&snap)) {
+            DepositL1PaymentState::OrphanedLocal(ids) => {
+                assert_eq!(ids.len(), 2, "must collect both duplicate orphaned txs");
+                assert!(ids.contains(&tx1_id));
+                assert!(ids.contains(&tx2_id));
+            }
+            other => panic!("expected OrphanedLocal, got {other:?}"),
+        }
+        // Portfolio pending balance must NOT falsely claim unbroadcast ghost txs as pending eCash.
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 0);
+
+        // 2) Move Money & Activity rows show "Not in local mempool" + "Abandon & Unlock",
+        //    NEVER false "Not broadcast (offline)", NEVER "Confirming (0/1)", and NEVER a 404 "Explorer" link.
+        let ctx = egui::Context::default();
+        for (tab, label) in [(Tab::Transfer, "Move Money"), (Tab::Activity, "Activity")] {
+            app.tab = tab;
+            app.ecash.activity_filter = ActivityPocketFilter::All;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            let texts = collect_painted_texts(&out);
+
+            assert!(
+                texts.iter().any(|t| t.contains("Not in local mempool")),
+                "{label} must show Not in local mempool; got: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("Not broadcast (offline)")),
+                "{label} must NOT falsely show Not broadcast (offline); got: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Abandon & Unlock"),
+                "{label} must show Abandon & Unlock button; got: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("Confirming (0/1)")),
+                "{label} must NOT show misleading Confirming (0/1) for orphaned tx"
+            );
+            assert!(
+                !texts.iter().any(|t| t == "Explorer"),
+                "{label} must NOT show a 404 Explorer link for orphaned tx"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Expired")) && texts.iter().any(|t| t == "Dismiss"),
+                "{label} must show Expired + Dismiss for expired unfunded quote; got: {texts:?}"
+            );
+        }
+
+        // 3) Abandon & Unlock cleans BOTH duplicate txs, unlocks pending_spent, dismisses quote,
+        //    persists to disk, and clears Portfolio pending balance.
+        let cleaned = app.abandon_orphaned_deposit(&orphaned_dep, Some(&snap));
+        assert_eq!(
+            cleaned, 2,
+            "must abandon both duplicate unbroadcast txs in one click"
+        );
+        assert!(app
+            .ecash
+            .dismissed_unpaid_quotes
+            .contains(&orphaned_dep.quote_id));
+        assert!(!app.is_deposit_visible_inflight(&orphaned_dep, Some(&snap)));
+        assert_eq!(app.funded_pending_ecash_grains(Some(&snap)), 0);
+        assert_eq!(
+            app.find_existing_l1_payment_for_deposit(&orphaned_dep, Some(&snap)),
+            None
+        );
+
+        let (is_err, toast_msg, _) = app.status_msg.as_ref().expect("recovery toast set");
+        assert!(!is_err);
+        assert_eq!(
+            toast_msg,
+            "Unlocked local Saving balance (note: this does not cancel a broadcast transaction on the network; if it confirms, it will still appear as confirmed)."
+        );
+
+        {
+            let guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_ref().unwrap();
+            assert!(aw.wallet.pending_spent.is_empty());
+            assert!(aw.wallet.pending_tx_raw.is_empty());
+            assert_eq!(
+                aw.wallet.tx_statuses.get(&tx1_id).map(String::as_str),
+                Some("abandoned")
+            );
+            assert_eq!(
+                aw.wallet.tx_statuses.get(&tx2_id).map(String::as_str),
+                Some("abandoned")
+            );
+        }
+
+        // Verify persisted wallet on disk has empty pending_spent and both txs marked "abandoned".
+        let reloaded = Wallet::load(&wallet_path, None).expect("reload persisted wallet");
+        assert!(reloaded.pending_spent.is_empty());
+        assert!(reloaded.pending_tx_raw.is_empty());
+        assert_eq!(
+            reloaded.tx_statuses.get(&tx1_id).map(String::as_str),
+            Some("abandoned")
+        );
+        assert_eq!(
+            reloaded.tx_statuses.get(&tx2_id).map(String::as_str),
+            Some("abandoned")
+        );
+
+        // Dismiss the second expired unfunded quote too -> 0 visible in-flight transfers remain.
+        app.cancel_unpaid_deposit_quote(&expired_unpaid_dep, Some(&snap));
+        assert_eq!(app.visible_inflight_transfer_count(Some(&snap)), 0);
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn portfolio_pocket_help_tooltips_render_cleanly_in_dark_and_light() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode);
+
+            for (title, intro, benefits, tradeoffs) in [
+                (
+                    "Spending (eCash)",
+                    "Everyday digital cash held with a federated mint.",
+                    "Instant payments (no waiting for blocks), private (off the public blockchain), and near-zero fees.",
+                    "Held in custody by the mint's guardians — great for everyday cash, while larger balances belong in Saving. Recoverable with your 24-word backup phrase as long as the mint stays online.",
+                ),
+                (
+                    "Saving (On-chain)",
+                    "Long-term savings stored directly on the Scruple blockchain.",
+                    "Full self-custody — only you control the keys, with no mint or third party to trust.",
+                    "Slower (waits for block confirmations), higher network fees, and recorded on the public blockchain. Best for larger amounts and long-term storage.",
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                crate::theme::apply_theme(&ctx, mode);
+
+                let mut icon_id = None;
+                let mut tip_rect = Rect::NOTHING;
+
+                // Frame 1: allocate the `?` help icon.
+                let raw1 = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                    ..Default::default()
+                };
+                let mut out1 = ctx.run_ui(raw1, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let resp = ui_kit::help_tooltip(ui, &p, 300.0, |ui| {
+                            views::render_pocket_help_tooltip(
+                                ui, &p, title, intro, benefits, tradeoffs,
+                            );
+                        });
+                        icon_id = Some(resp.id);
+                    });
+                });
+                out1.textures_delta.clear();
+
+                // Frames 2-3: focus the `?` icon (frame 2 is egui's popup sizing pass, frame 3 paints).
+                ctx.memory_mut(|m| m.request_focus(icon_id.unwrap()));
+                let mut texts = Vec::new();
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(640.0, 480.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            ui_kit::help_tooltip(ui, &p, 300.0, |ui| {
+                                tip_rect = ui
+                                    .scope(|ui| {
+                                        views::render_pocket_help_tooltip(
+                                            ui, &p, title, intro, benefits, tradeoffs,
+                                        );
+                                    })
+                                    .response
+                                    .rect;
+                            });
+                        });
+                    });
+                    out.textures_delta.clear();
+                    texts = collect_painted_texts(&out);
+                }
+                assert!(
+                    texts.iter().any(|t| t == title),
+                    "expected tooltip title {title:?} in {mode:?}; got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == "Benefits")
+                        && texts.iter().any(|t| t == "Trade-offs"),
+                    "expected Benefits and Trade-offs labels for {title:?} in {mode:?}"
+                );
+                assert!(
+                    tip_rect.width() <= 301.0,
+                    "tooltip exceeded max width 300px: {tip_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_ecash_renders_nostr_mint_and_readd_button_without_guard() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+
+        let (mut app, tmp_dir) = make_headless_test_app("mainnet_nostr_mint_ui", Tab::Overview);
+        app.network = Network::Mainnet;
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        ecash_snap.network = Network::Mainnet;
+        ecash_snap.federations[0].display_name = scruple::params::DEFAULT_MAINNET_MINT_NAME.into();
+        ecash_snap.federations[0].network = "mainnet".into();
+        ecash_snap.federations[0].guardian_urls =
+            vec![scruple::params::DEFAULT_MAINNET_MINT_URL.into()];
+        ecash_snap.federations[0].is_default = true;
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+
+        let snap = make_rich_ui_snapshot();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        // 1. Overview renders Spending card without any "Mainnet coming soon" placeholder.
+        app.tab = Tab::Overview;
+        let overview_texts = render_texts(&mut app);
+        assert!(
+            !overview_texts
+                .iter()
+                .any(|t| t.contains("Mainnet coming soon") || t.contains("Spending is on Testnet")),
+            "Mainnet overview must not show Testnet-only copy: {overview_texts:?}"
+        );
+
+        // 2. Mints tab renders "The Nostr Mint".
+        app.tab = Tab::Mints;
+        let mints_texts = render_texts(&mut app);
+        assert!(
+            mints_texts.iter().any(|t| t.contains("The Nostr Mint")),
+            "Mainnet Mints view must show The Nostr Mint: {mints_texts:?}"
+        );
+
+        // 3. When no mints are connected on Mainnet, shows "Connect The Nostr Mint" / "Re-add The Nostr Mint".
+        if let Some(s) = app.ecash.snapshot.as_mut() {
+            s.federations.clear();
+            s.default_mint_dismissed = true;
+        }
+        let empty_mints_texts = render_texts(&mut app);
+        assert!(
+            empty_mints_texts
+                .iter()
+                .any(|t| t.contains("Re-add The Nostr Mint")),
+            "Mainnet Mints view must offer Re-add The Nostr Mint: {empty_mints_texts:?}"
+        );
+        app.tab = Tab::Send;
+        app.ecash.send_pocket = MoneyPocket::Spending;
+        let send_no_mint_texts = render_texts(&mut app);
+        assert!(
+            send_no_mint_texts
+                .iter()
+                .any(|t| t.contains("Connect The Nostr Mint")),
+            "Mainnet Send empty state must offer Connect The Nostr Mint: {send_no_mint_texts:?}"
+        );
+
         shutdown_headless_test_app(app, tmp_dir);
     }
 }
