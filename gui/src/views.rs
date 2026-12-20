@@ -33,9 +33,9 @@ use crate::snapshot::{merge_history_rows, ChainTxHistoryRow, HistoryKind, UiSnap
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     action_button, card, card_eyebrow, compact_card, explorer_link, explorer_link_wrap, hairline,
-    help_tooltip, icon_button, inset_well, metric_tile_grid, nav_item, pill_badge, qr_card,
-    scruple_label, search_input, segmented_control, small_pill_button, status_dot, status_pill,
-    toolbar_row, tx_direction_icon, ButtonTone, MetricTile,
+    help_tooltip, icon_button, inset_well, metric_tile_grid, nav_item, pill_badge,
+    prominent_toggle, qr_card, scruple_label, search_input, segmented_control, small_pill_button,
+    status_dot, status_pill, toolbar_row, tx_direction_icon, ButtonTone, MetricTile, ToggleSegment,
 };
 use crate::visualizer::VisualizerView;
 use crate::{
@@ -957,30 +957,9 @@ impl ScrupleApp {
             },
         );
 
-        // Single-level sub-navigation / pocket switcher inside top header
-        if self.tab == Tab::Send {
-            ui.add_space(10.0);
-            segmented_control(
-                ui,
-                p,
-                &mut self.ecash.send_pocket,
-                &[
-                    (MoneyPocket::Spending, "Spending"),
-                    (MoneyPocket::Saving, "Saving"),
-                ],
-            );
-        } else if self.tab == Tab::Receive {
-            ui.add_space(10.0);
-            segmented_control(
-                ui,
-                p,
-                &mut self.ecash.receive_pocket,
-                &[
-                    (MoneyPocket::Spending, "Spending"),
-                    (MoneyPocket::Saving, "Saving"),
-                ],
-            );
-        } else if self.tab == Tab::Activity {
+        // Single-level sub-navigation inside top header
+        // (Send & Receive render a larger, centered Spending/Saving toggle directly above their main interface.)
+        if self.tab == Tab::Activity {
             ui.add_space(10.0);
             segmented_control(
                 ui,
@@ -3217,7 +3196,34 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ tab: send
 
+    fn render_pocket_toggle(ui: &mut Ui, p: &Palette, pocket: &mut MoneyPocket) {
+        prominent_toggle(
+            ui,
+            p,
+            pocket,
+            &[
+                ToggleSegment {
+                    value: MoneyPocket::Spending,
+                    title: "Spending",
+                    subtitle: "Instant eCash",
+                    icon: Icon::Bolt,
+                    accent: p.accent,
+                },
+                ToggleSegment {
+                    value: MoneyPocket::Saving,
+                    title: "Saving",
+                    subtitle: "On-chain",
+                    icon: Icon::Coins,
+                    accent: p.info,
+                },
+            ],
+            520.0,
+        );
+        ui.add_space(14.0);
+    }
+
     pub(crate) fn tab_send(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
+        Self::render_pocket_toggle(ui, p, &mut self.ecash.send_pocket);
         if self.ecash.send_pocket == MoneyPocket::Spending {
             self.render_send_spending(ui, p);
             return;
@@ -3747,6 +3753,7 @@ impl ScrupleApp {
     // ------------------------------------------------------------ tab: receive
 
     pub(crate) fn tab_receive(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
+        Self::render_pocket_toggle(ui, p, &mut self.ecash.receive_pocket);
         if self.ecash.receive_pocket == MoneyPocket::Spending {
             self.render_receive_spending(ui, p);
             return;

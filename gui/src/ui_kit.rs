@@ -924,6 +924,212 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
+/// Configuration for a single option inside [`prominent_toggle`].
+pub struct ToggleSegment<'a, T> {
+    pub value: T,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub icon: Icon,
+    pub accent: Color32,
+}
+
+/// Large, centered, high-contrast two-or-more option toggle with icons and subtitles,
+/// designed to sit prominently above primary workspaces (e.g. Spending vs Saving).
+pub fn prominent_toggle<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    current: &mut T,
+    options: &[ToggleSegment<'_, T>],
+    max_width: f32,
+) -> bool {
+    if options.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    let avail = ui.available_width().max(120.0);
+    let total_w = avail.min(max_width).max(120.0);
+    let pad = 5.0_f32;
+    let gap = 6.0_f32;
+    let seg_h = 54.0_f32;
+    let total_h = seg_h + pad * 2.0;
+
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail, total_h), Sense::hover());
+    let left_pad = ((avail - total_w) * 0.5).floor().max(0.0);
+    let outer_rect = Rect::from_min_size(
+        Pos2::new(row_rect.min.x + left_pad, row_rect.min.y),
+        Vec2::new(total_w, total_h),
+    );
+
+    let track_fill = if p.dark { p.bg_card } else { p.bg_sidebar };
+    ui.painter().rect(
+        outer_rect,
+        CornerRadius::same(14),
+        track_fill,
+        Stroke::new(1.0, p.border_default),
+        egui::StrokeKind::Inside,
+    );
+
+    let n = options.len() as f32;
+    let seg_w = ((total_w - pad * 2.0 - gap * (n - 1.0)) / n).max(1.0);
+    let mut x = outer_rect.min.x + pad;
+    let y = outer_rect.min.y + pad;
+    let base_id = ui.next_auto_id();
+
+    for (idx, opt) in options.iter().enumerate() {
+        let selected = *current == opt.value;
+        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(seg_w, seg_h));
+        let resp = ui
+            .interact(rect, base_id.with(idx), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+
+        if selected {
+            let shadow = Shadow {
+                offset: [0, 2],
+                blur: 6,
+                spread: 0,
+                color: p.shadow_color,
+            };
+            ui.painter()
+                .add(shadow.as_shape(rect, CornerRadius::same(10)));
+        }
+
+        let fill = if selected {
+            if p.dark {
+                lerp_color(p.bg_elevated, opt.accent, 0.16)
+            } else {
+                lerp_color(p.bg_card, opt.accent, 0.08)
+            }
+        } else if hovered {
+            p.bg_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            Stroke::new(1.5, opt.accent)
+        } else if hovered {
+            Stroke::new(1.0, p.border_subtle)
+        } else {
+            Stroke::NONE
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let title_font = FontId::new(
+            15.0,
+            if selected {
+                font_bold()
+            } else {
+                font_semibold()
+            },
+        );
+        let sub_font = FontId::new(11.5, FontFamily::Proportional);
+        let title_fg = if selected || hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let sub_fg = if selected {
+            p.text_secondary
+        } else {
+            p.text_muted
+        };
+
+        let title_galley = ui
+            .painter()
+            .layout_no_wrap(opt.title.to_owned(), title_font, title_fg);
+        let sub_galley = if opt.subtitle.is_empty() {
+            None
+        } else {
+            Some(
+                ui.painter()
+                    .layout_no_wrap(opt.subtitle.to_owned(), sub_font, sub_fg),
+            )
+        };
+
+        let icon_box = if seg_w < 170.0 { 26.0 } else { 32.0 };
+        let icon_gap = if seg_w < 170.0 { 8.0 } else { 10.0 };
+        let text_w = title_galley
+            .size()
+            .x
+            .max(sub_galley.as_ref().map_or(0.0, |g| g.size().x));
+        let content_w = icon_box + icon_gap + text_w;
+        let content_left = (rect.center().x - content_w * 0.5).max(rect.min.x + 8.0);
+
+        let clipped = ui.painter().with_clip_rect(rect.shrink(4.0));
+
+        // Icon badge
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(content_left, rect.center().y - icon_box * 0.5),
+            Vec2::splat(icon_box),
+        );
+        let badge_fill = if selected {
+            p.tint(opt.accent)
+        } else if p.dark {
+            p.bg_elevated
+        } else {
+            p.bg_card
+        };
+        let badge_stroke = if selected {
+            Stroke::new(1.0, p.tint_border(opt.accent))
+        } else {
+            Stroke::new(1.0, p.border_subtle)
+        };
+        let icon_col = if selected || hovered {
+            opt.accent
+        } else {
+            p.text_muted
+        };
+        clipped.rect(
+            icon_rect,
+            CornerRadius::same(8),
+            badge_fill,
+            badge_stroke,
+            egui::StrokeKind::Inside,
+        );
+        paint_icon(
+            &clipped,
+            Rect::from_center_size(icon_rect.center(), Vec2::splat((icon_box * 0.52).round())),
+            opt.icon,
+            icon_col,
+        );
+
+        // Stacked title + subtitle
+        let text_x = icon_rect.max.x + icon_gap;
+        let title_h = title_galley.size().y;
+        if let Some(sub_g) = sub_galley {
+            let line_gap = 1.5_f32;
+            let text_h = title_h + line_gap + sub_g.size().y;
+            let text_top = rect.center().y - text_h * 0.5;
+            clipped.galley(Pos2::new(text_x, text_top), title_galley, title_fg);
+            clipped.galley(
+                Pos2::new(text_x, text_top + title_h + line_gap),
+                sub_g,
+                sub_fg,
+            );
+        } else {
+            let text_top = rect.center().y - title_h * 0.5;
+            clipped.galley(Pos2::new(text_x, text_top), title_galley, title_fg);
+        }
+
+        if resp.clicked() && !selected {
+            *current = opt.value;
+            changed = true;
+            ui.ctx().request_repaint();
+        }
+        x += seg_w + gap;
+    }
+
+    changed
+}
+
 /// Data for a single KPI tile in [`metric_tile_grid`].
 pub struct MetricTile<'a> {
     pub title: &'a str,
@@ -1800,6 +2006,113 @@ mod tests {
             assert!(
                 tooltip_rendered,
                 "tooltip should render cleanly when focused ({mode:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn prominent_toggle_switches_selection_and_fits_narrow_widths() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Pocket {
+            Spending,
+            Saving,
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode);
+            for viewport_w in [320.0_f32, 640.0, 1280.0] {
+                let mut current = Pocket::Spending;
+                let (outer, _) = run_in_rect(viewport_w, 120.0, |ui| {
+                    let changed = prominent_toggle(
+                        ui,
+                        &p,
+                        &mut current,
+                        &[
+                            ToggleSegment {
+                                value: Pocket::Spending,
+                                title: "Spending",
+                                subtitle: "Instant eCash",
+                                icon: Icon::Bolt,
+                                accent: p.accent,
+                            },
+                            ToggleSegment {
+                                value: Pocket::Saving,
+                                title: "Saving",
+                                subtitle: "On-chain",
+                                icon: Icon::Coins,
+                                accent: p.info,
+                            },
+                        ],
+                        520.0,
+                    );
+                    assert!(!changed);
+                });
+                assert!(outer.width() <= viewport_w + 1.0);
+                assert!(outer.height() >= 60.0);
+            }
+
+            // Frame 0: warm up layout, then click the right segment to switch to Saving.
+            let ctx = egui::Context::default();
+            crate::theme::apply_theme(&ctx, mode);
+            let mut current = Pocket::Spending;
+            let click_pos = Pos2::new(450.0, 40.0);
+
+            let run_toggle =
+                |ctx: &egui::Context, current: &mut Pocket, events: Vec<egui::Event>| {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 140.0))),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            prominent_toggle(
+                                ui,
+                                &p,
+                                current,
+                                &[
+                                    ToggleSegment {
+                                        value: Pocket::Spending,
+                                        title: "Spending",
+                                        subtitle: "Instant eCash",
+                                        icon: Icon::Bolt,
+                                        accent: p.accent,
+                                    },
+                                    ToggleSegment {
+                                        value: Pocket::Saving,
+                                        title: "Saving",
+                                        subtitle: "On-chain",
+                                        icon: Icon::Coins,
+                                        accent: p.info,
+                                    },
+                                ],
+                                520.0,
+                            );
+                        });
+                    });
+                    out.textures_delta.clear();
+                };
+
+            run_toggle(&ctx, &mut current, Vec::new());
+            for pressed in [true, false] {
+                run_toggle(
+                    &ctx,
+                    &mut current,
+                    vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(
+                current,
+                Pocket::Saving,
+                "clicking right segment should select Saving ({mode:?})"
             );
         }
     }
