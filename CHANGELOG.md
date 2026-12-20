@@ -7,27 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- **RPC accept loop wakes on a connection (`src/rpc.rs`, `src/p2p.rs`, `tests/rpc_latency.rs`):**
-  - The listener now blocks in `accept` instead of polling every 25 ms, and shutdown wakes it with one loopback connection. A fresh-connection `info` call drops from about 25 ms to under 0.2 ms at the median on loopback, the idle listener no longer wakes 40 times a second, and accepted streams set `TCP_NODELAY`. Limits, 503 replies and every response are unchanged. No consensus changes.
+## [0.1.0] - 2026-12-20
+
+SIP-0002 federated eCash integration (`Spending` & `Saving` accounts across CLI and desktop GUI), idle CPU/thermal-aware mining mode, lower-latency RPC & `wait_tip` long polling, shared RandomX header verification, header sync and pool share freshness fixes, Arch Linux (AUR) packaging, and Orchard Flatpak publishing (no consensus changes).
 
 ### Added
-- **`SharedVerifier` thread safe RandomX verifier (`src/pow.rs`, `tests/shared_verifier.rs`):**
+- **SIP-0002 Federated eCash — Spending & Saving Accounts (`src/ecash/`, `src/cli_ecash.rs`, `gui/src/{ecash,ecash_view,views,ui_kit}.rs`, #54):**
+  - Integrated post-quantum federated eCash mint support (`scruple-cash-core` / `scruple-cash-wallet`) with owner-authenticated mint claims, deterministic 24-word seed backup/recovery, encrypted local eCash storage synchronized with wallet encryption, and CLI commands (`scruple ecash ...`).
+  - Added **Spending** (instant eCash) and **Saving** (on-chain) accounts to the desktop GUI Portfolio, **Send** and **Receive** (with a prominent centered Spending/Saving toggle above the workspace), **Move Money** Saving ↔ Spending transfers, **Mints** management, and unified **Activity** history.
+- **`SharedVerifier` thread safe RandomX verifier (`src/pow.rs`, `tests/shared_verifier.rs`, #48):**
   - `SharedVerifier::hash_header(&self, seed, header)` and `verify_header` hold one light cache per seed (two seeds, least recently used) behind a lock and give every call its own short lived VM, so N threads verify with one 256 MiB cache instead of N engines. A concurrent first call for a seed builds the cache once. `RandomXEngine` and every hash it returns are unchanged. No consensus changes.
-- **`wait_tip` RPC long poll (`src/rpc.rs`, `src/chain.rs`, `src/p2p.rs`, `SPEC.md`, `tests/wait_tip.rs`):**
+- **`wait_tip` RPC long poll (`src/rpc.rs`, `src/chain.rs`, `src/p2p.rs`, `SPEC.md`, `tests/wait_tip.rs`, #48):**
   - `wait_tip` with `tip_hash` and `timeout_ms` answers with the `info` fields plus `changed`, `waited_ms`, `timeout_ms_applied` and `timeout_clamped` as soon as the active tip differs from `tip_hash`, so a pool needs one call instead of polling `info`. The wait is clamped to the 15 s request deadline, limited to 32 waiters (8 per non-loopback IP), authenticated like every call and released on shutdown. `info` and every other response are unchanged. No consensus changes.
-- **Orchard Publishing (`packaging/orchard/`, `.github/workflows/{release.yml,orchard.yml}`):**
-  - Tagged builds push the Flatpak to `ghcr.io/scruple-money/money.scruple.wallet` as an unsigned Orchard image, and publishing the GitHub release signs and announces it on [Orchard](https://github.com/Letdown2491/orchard), a permissionless Flatpak store. Release notes come from the metainfo, and prereleases are skipped.
-  - Publishing needs a one-time setup by the maintainers: the `ORCHARD_NSEC` publisher key secret, a public container package, and an `orchard.txt` repository proof.
-- **Idle Mining Mode (`src/idle/`, `src/pow.rs`, `src/pool.rs`, `src/rpc.rs`, `src/main.rs`, `gui/src/{main.rs,miner.rs,views.rs}`):**
+- **Idle Mining Mode (`src/idle/`, `src/pow.rs`, `src/pool.rs`, `src/rpc.rs`, `src/main.rs`, `gui/src/{main.rs,miner.rs,views.rs}`, #37):**
   - Added `scruple mine --idle` (continuous solo and `--pool`) and a GUI checkbox: `--threads` becomes the maximum and the number of active workers scales down smoothly to zero as the worst enabled signal rises, then recovers as it falls. Workers run at low priority and the highest-numbered workers park first. No consensus changes.
   - Signals, each smoothed with a time-based exponential moving average: other-process CPU load (`--idle-max-load`, default 100%, our own usage excluded; Linux, macOS, Windows), CPU pressure stall (`--idle-max-psi`, default 50%, per-cgroup PSI excluding the miner's own cgroup; Linux), and thermal state (Linux package temperature on a log scale of headroom to TjMax plus kernel throttle time, `--idle-max-temp` sets TjMax; macOS system thermal pressure level; Windows clock limit versus max).
   - Added `--no-idle-load`, `--no-idle-psi` and `--no-idle-thermal` to drop a signal, for example to let the CPU manage its own heat. `--threads` now defaults to all logical CPUs.
+- **Orchard Publishing (`packaging/orchard/`, `.github/workflows/{release.yml,orchard.yml}`, #40):**
+  - Tagged builds push the Flatpak to `ghcr.io/scruple-money/money.scruple.wallet` as an unsigned Orchard image, and publishing the GitHub release signs and announces it on [Orchard](https://github.com/Letdown2491/orchard), a permissionless Flatpak store. Release notes come from the metainfo, and prereleases are skipped.
+  - Publishing needs a one-time setup by the maintainers: the `ORCHARD_NSEC` publisher key secret, a public container package, and an `orchard.txt` repository proof.
+- **Arch Linux (AUR) Package (`packaging/aur/`, #44):**
+  - Added native Arch Linux `PKGBUILD`, `.SRCINFO`, and packaging documentation reusing upstream desktop entry and AppStream metadata.
+
+### Changed
+- **RPC accept loop wakes on a connection (`src/rpc.rs`, `src/p2p.rs`, `tests/rpc_latency.rs`, #48):**
+  - The listener now blocks in `accept` instead of polling every 25 ms, and shutdown wakes it with one loopback connection. A fresh-connection `info` call drops from about 25 ms to under 0.2 ms at the median on loopback, the idle listener no longer wakes 40 times a second, and accepted streams set `TCP_NODELAY`. Limits, 503 replies and every response are unchanged. No consensus changes.
 
 ### Fixed
-- **Header Sync Stall and Unbounded Session Threads (`src/p2p.rs`):**
+- **Header Sync Stall and Unbounded Session Threads (`src/p2p.rs`, #43):**
   - Header batches delivered by several peers at once no longer repeat RandomX verification. Headers whose PoW already passed (a bounded cache keyed by seed and block hash) or that another session has since committed are skipped. Failures are never cached, and consensus rules are unchanged.
   - A dropped session now keeps its outbound slot until its reader thread exits, and live inbound readers are capped at `max_inbound + 16`, so connection churn can no longer pile up blocked threads and sockets. A failed session, dial or probe thread spawn is logged and cleaned up instead of panicking.
+- **Pool Share Freshness (`src/pool.rs`, #52):**
+  - Included `job_id` in worker mining keys, expired superseded job IDs, logged `job_id` on share submits, and deferred early ping until hashrate is live.
+- **RPC Non-Loopback Warning Clarity (`src/rpc.rs`, #50):**
+  - Clarified the non-loopback bind warning when the OS rewrites a loopback bind address.
 
 ## [0.0.7] - 2026-12-12
 
@@ -207,7 +220,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/scruple-money/scruple/compare/v0.0.7...v0.1.0
 [0.0.7]: https://github.com/scruple-money/scruple/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/scruple-money/scruple/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/scruple-money/scruple/compare/v0.0.4...v0.0.5
