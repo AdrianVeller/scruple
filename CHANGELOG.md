@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+Security patch release remediating all 8 verified findings from the `v0.1.0` security audit (#56–#59, PR #60) and updating `fips204` to `0.5.2` for `RUSTSEC-2026-0707` (no consensus changes; fully backward-compatible with existing nodes and eCash mints).
+
+### Security
+- **Multisig Vault Change Spoofing Prevention (`src/wallet.rs`, `gui/src/{multisig,multisig_view}.rs`, #56 / BBH-2026-1-000179):**
+  - Rejected unreferenced `multisig_descriptors` in `PartialTx::validate_and_measure`.
+  - Classified vault change strictly from locally saved vault address pools (never from untrusted `PartialTx.multisig_descriptors`) in the desktop GUI cosign panel, broadcast summary, and CLI `format_inspection_summary`, and removed the untrusted `build_spend_celebration` wrapper.
+  - Displayed full Bech32m addresses for all non-vault outputs plus high-fee (`> 0.01 XSL` or `> 5%`) and unmatched-vault warnings in the GUI cosign panel.
+- **Off-Lock Block RandomX PoW & O(1) Pre-PoW Side-Branch Gate (`src/chain.rs`, `src/p2p.rs`, #56 / BBH-2026-1-000180):**
+  - Evaluated cheap header checks and a strictly O(1)-bounded `check_side_branch_pre_pow_gate` (`<= 6` ancestor lookups, zero `find_reorg_path` scans) before running RandomX PoW or Merkle root hashing, preventing uncached `LowWorkSideBranch` cache thrashing and chain-lock starvation.
+  - Split `NodeContext::add_block_raw` so P2P block RandomX PoW runs off the `ChainState` mutex via `VerifiedPowCache`.
+- **Mempool & RBF Off-Lock SQIsign CPU-DoS Hardening (`src/chain.rs`, `src/p2p.rs`, #56 / BBH-2026-1-000181):**
+  - Mirrored `preflight_mempool_tx`'s `rbf_superseded` / existing-`dsproofs` short-circuit in `preflight_rbf_bump` to eliminate unpenalized `MSG_TX_BUMP` replay verification.
+  - Ran `check_mempool_multisig_pubkeys` before `verify_tx_sigs` and cached rejected non-standard `wtxid`s and offending multisig `addr_hash`es in bounded tip-scoped caches cleared on tip change.
+- **IBD Duplicate-Block Body Integrity & Staller Accounting (`src/p2p.rs`, #57 / BBH-2026-2-000182):**
+  - Verified full block body integrity on `DuplicateBlock` (banning bogus bodies via `SCORE_INVALID_BLOCK`) and gated `blocks_delivered`, `consecutive_inflight_timeouts` resets, and `verified_height` updates strictly on `was_inflight` (and `!already_pending` for `UnknownParent`).
+- **Pinned-IP Single-Pass eCash Auto-Join (`src/ecash/session.rs`, #57 / BBH-2026-2-000183):**
+  - Replaced two-step probe-then-join in `auto_join_token_gateway` with a single-pass pinned-IP HTTPS (`rustls` + SNI, zero redirects) join that resolves DNS once, rejects non-public IPv4/IPv6 ranges, canonicalizes/deduplicates and validates all advertised guardian URLs before opening any guardian TCP connection, enforces `>= M` quorum digests over all security-critical `FederationInfo` fields, and preserves upstream Epoch-0 bootstrap probing and concurrent root retries.
+- **Dependency Advisory Fix (`Cargo.lock`, PR #60):**
+  - Updated `fips204` `0.5.1` → `0.5.2` to resolve `RUSTSEC-2026-0707`.
+
+### Fixed
+- **Pool Miner Liveness & Bounded Job Queue (`src/pool.rs`, #58 / BBH-2026-3-000184):**
+  - Updated `last_rx` strictly on semantically valid, accepted `PoolServerMsg` frames, added a `worker_idle_since` reconnect watchdog (armed on `Welcome` and on nonce-slice exhaustion), and replaced the unbounded `job_tx` channel with a single-slot `LatestJobSlot`.
+- **GUI Wallet Deletion `.ecash/` Cleanup & Warnings (`gui/src/{dialogs,wallet_store}.rs`, `src/ecash/{mod,storage}.rs`, #58 / BBH-2026-3-000185):**
+  - Added eCash balance, unclaimed-token, and `.ecash/` sidecar warnings to `Dialog::DeleteWallet`, stopped the eCash worker cleanly to release `EcashDirLock`, and removed `<wallet>.ecash/` before deleting the wallet `.json`/`.lock` files.
+- **Spec Alignment & Mainnet DNS Seeds (`SPEC.md`, `src/params.rs`, #59 / BBH-2026-4-000186):**
+  - Aligned `SPEC.md` FSS-RBF wording with `evaluate_rbf_bump_policy`'s exact `(addr_version, addr_hash, amount)` multiset matching and removed third-party VPS hostname `vm-2294.lnvps.cloud:18333` from `MAINNET_DNS_SEEDS`.
+
 ## [0.1.0] - 2026-12-20
 
 SIP-0002 federated eCash integration (`Spending` & `Saving` accounts across CLI and desktop GUI), idle CPU/thermal-aware mining mode, lower-latency RPC & `wait_tip` long polling, shared RandomX header verification, header sync and pool share freshness fixes, Arch Linux (AUR) packaging, and Orchard Flatpak publishing (no consensus changes).
@@ -220,7 +250,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/scruple-money/scruple/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/scruple-money/scruple/compare/v0.0.7...v0.1.0
 [0.0.7]: https://github.com/scruple-money/scruple/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/scruple-money/scruple/compare/v0.0.5...v0.0.6
