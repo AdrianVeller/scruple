@@ -2716,7 +2716,7 @@ impl ScrupleApp {
             self.view.selected_address = sel;
         }
         if derive_requested {
-            self.derive_next_receive(&snap.used_addr_hashes);
+            self.derive_next_receive(&snap.used_addr_hashes, false);
         }
         if let Some(addr) = copied {
             ui.ctx().copy_text(addr.clone());
@@ -2950,6 +2950,7 @@ impl ScrupleApp {
                                     s.utxo.output.addr_version,
                                     &s.utxo.output.addr_hash,
                                 );
+                                let address_label = labels.get(&addr_str).map(String::as_str);
                                 let amt_col = if frozen {
                                     p.cyan
                                 } else if !s.mature {
@@ -3004,20 +3005,39 @@ impl ScrupleApp {
                                                 Align::LEFT,
                                                 31.0,
                                                 |ui| {
-                                                    let title = if !lbl.is_empty() {
-                                                        lbl.to_string()
+                                                    let full_title = if !lbl.is_empty() {
+                                                        format!("{key} · {lbl}")
                                                     } else if s.utxo.is_coinbase {
                                                         format!("Coinbase {key}")
                                                     } else {
                                                         format!("UTXO {key}")
                                                     };
+                                                    let title_font = FontId::new(12.5, font_semibold());
+                                                    let title_width = ui.painter().layout_no_wrap(
+                                                        full_title.clone(),
+                                                        title_font.clone(),
+                                                        p.text_primary,
+                                                    ).size().x;
+                                                    let title = if !lbl.is_empty() && title_width > ui.available_width() {
+                                                        let abbreviated_label = short(lbl, 7);
+                                                        let mut keep = 12;
+                                                        loop {
+                                                            let line = format!("{} · {abbreviated_label}", short(&key, keep));
+                                                            let width = ui.painter().layout_no_wrap(
+                                                                line.clone(), title_font.clone(), p.text_primary,
+                                                            ).size().x;
+                                                            if width <= ui.available_width() || keep == 1 {
+                                                                break line;
+                                                            }
+                                                            keep -= 1;
+                                                        }
+                                                    } else {
+                                                        full_title.clone()
+                                                    };
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(title)
-                                                                .font(FontId::new(
-                                                                    12.5,
-                                                                    font_semibold(),
-                                                                ))
+                                                                .font(title_font)
                                                                 .color(if frozen {
                                                                     p.text_muted
                                                                 } else {
@@ -3025,23 +3045,86 @@ impl ScrupleApp {
                                                                 }),
                                                         )
                                                         .truncate(),
-                                                    );
+                                                    ).on_hover_text(full_title);
                                                     let shown_addr = fit_str_middle(
                                                         &addr_str,
                                                         (cell_rect.width() - 78.0).max(80.0),
                                                         6.8,
                                                         7,
                                                     );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{key} · {shown_addr}"
-                                                        ))
-                                                        .font(FontId::new(
-                                                            11.0,
-                                                            FontFamily::Monospace,
-                                                        ))
-                                                        .color(p.text_muted),
-                                                    );
+                                                    let address_line = match address_label {
+                                                        Some(label) if !label.is_empty() => {
+                                                            let full = format!("Address: {label} · {addr_str}");
+                                                            let font = FontId::new(11.0, FontFamily::Monospace);
+                                                            let fits = |text: &str| {
+                                                                ui.painter().layout_no_wrap(
+                                                                    text.to_owned(), font.clone(), p.text_muted,
+                                                                ).size().x <= (ui.available_width() - 2.0).max(0.0)
+                                                            };
+                                                            if fits(&full) {
+                                                                full
+                                                            } else {
+                                                                let minimum_address = short(&addr_str, 7);
+                                                                let mut prefix = "Address: ";
+                                                                let mut visible_label = label.to_owned();
+                                                                if !fits(&format!("{prefix}{visible_label} · {minimum_address}")) {
+                                                                    prefix = "";
+                                                                }
+                                                                if !fits(&format!("{visible_label} · {minimum_address}")) {
+                                                                    let count = label.chars().count();
+                                                                    let suffix: String = label.chars().skip(count.saturating_sub(7)).collect();
+                                                                    let mut low = 1;
+                                                                    let mut high = count.saturating_sub(8);
+                                                                    let mut best = None;
+                                                                    while low <= high {
+                                                                        let keep = low + (high - low) / 2;
+                                                                        let start: String = label.chars().take(keep).collect();
+                                                                        let candidate = format!("{start}…{suffix}");
+                                                                        if fits(&format!("{candidate} · {minimum_address}")) {
+                                                                            best = Some(candidate);
+                                                                            low = keep + 1;
+                                                                        } else {
+                                                                            high = keep - 1;
+                                                                        }
+                                                                    }
+                                                                    visible_label = best.unwrap_or_else(|| short(label, 1));
+                                                                }
+                                                                let mut low = 7;
+                                                                let mut high = (addr_str.chars().count() / 2).max(low);
+                                                                let mut best = None;
+                                                                while low <= high {
+                                                                    let keep = low + (high - low) / 2;
+                                                                    let line = format!("{prefix}{visible_label} · {}", short(&addr_str, keep));
+                                                                    if fits(&line) {
+                                                                        best = Some(line);
+                                                                        low = keep + 1;
+                                                                    } else {
+                                                                        high = keep - 1;
+                                                                    }
+                                                                }
+                                                                best.unwrap_or(minimum_address)
+                                                            }
+                                                        }
+                                                        _ if !lbl.is_empty() => shown_addr,
+                                                        _ => format!("{key} · {shown_addr}"),
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(address_line)
+                                                            .font(FontId::new(
+                                                                11.0,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(p.text_muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(match address_label {
+                                                        Some(label) if !label.is_empty() => {
+                                                            format!("Address label: {label}\nAddress: {addr_str}")
+                                                        }
+                                                        _ => format!("Address: {addr_str}"),
+                                                    });
                                                 },
                                             );
                                         }
@@ -3766,7 +3849,22 @@ impl ScrupleApp {
             );
             return;
         }
-        let preview = self.next_unused_receive_preview(snap);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Address format:").color(p.text_secondary));
+            segmented_control(
+                ui,
+                p,
+                &mut self.view.recv_legacy_format,
+                &[(false, "Bech32m"), (true, "Legacy")],
+            );
+        });
+        ui.add_space(8.0);
+        let preview = self
+            .next_unused_receive_preview(snap)
+            .and_then(|(idx, address, label)| {
+                self.receive_address_display(&address)
+                    .map(|display| (idx, display, label))
+            });
         let mut derive = false;
         let mut copied: Option<String> = None;
         let mut qr_for: Option<String> = None;
@@ -3970,8 +4068,11 @@ impl ScrupleApp {
                                     .get(&k.address)
                                     .map(String::as_str)
                                     .unwrap_or("");
-                                let is_copied = self.was_just_copied(&k.address);
-                                let row_url = explorer::address_url(self.network, &k.address);
+                                let Some(display_address) = self.receive_key_display(k) else {
+                                    continue;
+                                };
+                                let is_copied = self.was_just_copied(&display_address);
+                                let row_url = explorer::address_url(self.network, &display_address);
                                 let row_tip = explorer::explorer_tooltip(
                                     "address",
                                     &row_url,
@@ -4033,7 +4134,7 @@ impl ScrupleApp {
                                                     .truncate(),
                                                 );
                                                 let shown_addr = fit_str_middle(
-                                                    &k.address,
+                                                    &display_address,
                                                     (cell_rect.width() - 18.0).max(95.0),
                                                     7.0,
                                                     9,
@@ -4081,7 +4182,7 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    qr_for = Some(k.address.clone());
+                                                    qr_for = Some(display_address.clone());
                                                 }
                                                 if icon_button(
                                                     &mut btn_ui,
@@ -4100,7 +4201,7 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    copied = Some(k.address.clone());
+                                                    copied = Some(display_address.clone());
                                                 }
                                             });
                                         }
@@ -4124,7 +4225,7 @@ impl ScrupleApp {
             self.open_explorer_url(&url);
         }
         if derive {
-            self.derive_next_receive(&snap.used_addr_hashes);
+            self.derive_next_receive(&snap.used_addr_hashes, true);
         }
     }
 

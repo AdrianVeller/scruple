@@ -346,6 +346,7 @@ pub(crate) struct WalletViewState {
     pub(crate) addr_unused_only: bool,
     pub(crate) addr_filter: AddrFilter,
     pub(crate) recv_show_change: bool,
+    pub(crate) recv_legacy_format: bool,
     pub(crate) hist_query: String,
     pub(crate) hist_dir: usize,
     pub(crate) selected_txid: Option<String>,
@@ -368,6 +369,7 @@ impl Default for WalletViewState {
             addr_unused_only: false,
             addr_filter: AddrFilter::All,
             recv_show_change: false,
+            recv_legacy_format: false,
             hist_query: String::new(),
             hist_dir: 0,
             selected_txid: None,
@@ -1084,7 +1086,11 @@ impl ScrupleApp {
         }
     }
 
-    pub(crate) fn derive_next_receive(&mut self, known_used: &HashSet<Hash32>) {
+    pub(crate) fn derive_next_receive(
+        &mut self,
+        known_used: &HashSet<Hash32>,
+        use_receive_format: bool,
+    ) {
         let res = {
             let mut guard = self.active_wallet.lock().unwrap();
             match guard.as_mut() {
@@ -1118,10 +1124,16 @@ impl ScrupleApp {
         match res {
             Ok(rec) => {
                 self.mark_wallet_dirty();
+                let address = if use_receive_format {
+                    self.receive_address_display(&rec.address)
+                        .unwrap_or_else(|| rec.address.clone())
+                } else {
+                    rec.address.clone()
+                };
                 self.set_ok(format!(
                     "Derived receive address #{} ({})",
                     rec.index.unwrap_or(0),
-                    short(&rec.address, 10)
+                    short(&address, 10)
                 ));
             }
             Err(e) => self.set_err(e),
@@ -1597,6 +1609,19 @@ impl ScrupleApp {
     }
 
     // ------------------------------------------------------------ wallet helpers
+
+    pub(crate) fn receive_address_display(&self, address: &str) -> Option<String> {
+        if self.view.recv_legacy_format {
+            Some(address.to_owned())
+        } else {
+            let (version, hash) = scruple::crypto::parse_address(address).ok()?;
+            Some(format_address_bech32m(self.network, version, &hash))
+        }
+    }
+
+    pub(crate) fn receive_key_display(&self, key: &KeyRecord) -> Option<String> {
+        self.receive_address_display(&key.address)
+    }
 
     pub(crate) fn next_unused_receive_preview(
         &self,
@@ -2780,6 +2805,206 @@ mod tests {
     }
 
     #[test]
+    fn coins_show_the_owning_address_label() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let node = NodeContext::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+                max_inbound: None,
+                no_announce: false,
+                seed_mode: false,
+            },
+        );
+        let tmp =
+            std::env::temp_dir().join(format!("scruple_gui_coin_label_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let (mut wallet, _) = Wallet::create_new();
+        let hash = wallet.keys[0].addr_hash().unwrap();
+        wallet.set_label(
+            wallet.keys[0].address.clone(),
+            "Savings label with a deliberately long address tag for narrow layouts",
+        );
+        wallet.set_label("1:0:0", "Savings account January");
+        wallet.set_label("1:0:1", "Other coin");
+        wallet.set_label("123456789012:123456:54321", "Savings account February");
+        let path = tmp.join("test.json");
+        let active = ActiveWallet {
+            name: "test".into(),
+            path: path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet,
+            _lock: WalletFileLock::acquire(&path).unwrap(),
+        };
+        let mut app = ScrupleApp::new(
+            node,
+            tmp.clone(),
+            tmp.clone(),
+            None,
+            Some(active),
+            None,
+            Network::Devnet,
+            "127.0.0.1:0".into(),
+            Tab::Coins,
+        );
+        let snap = UiSnapshot {
+            height: 100,
+            utxos: vec![
+                SpendableUtxo {
+                    outpoint: OutPoint {
+                        height: 1,
+                        tx_index: 0,
+                        out_index: 0,
+                    },
+                    utxo: Utxo {
+                        txid: [1; 32],
+                        output: Output::new_v1(hash, 10_000),
+                        is_coinbase: false,
+                    },
+                    mature: true,
+                },
+                SpendableUtxo {
+                    outpoint: OutPoint {
+                        height: 1,
+                        tx_index: 0,
+                        out_index: 1,
+                    },
+                    utxo: Utxo {
+                        txid: [1; 32],
+                        output: Output::new_v1([0x22; 32], 10_000),
+                        is_coinbase: false,
+                    },
+                    mature: true,
+                },
+                SpendableUtxo {
+                    outpoint: OutPoint {
+                        height: 123456789012,
+                        tx_index: 123456,
+                        out_index: 54321,
+                    },
+                    utxo: Utxo {
+                        txid: [2; 32],
+                        output: Output::new_v1([0x33; 32], 10_000),
+                        is_coinbase: false,
+                    },
+                    mature: true,
+                },
+            ],
+            ..UiSnapshot::default()
+        };
+        let ctx = egui::Context::default();
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(520.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| app.tab_coins(ui, &snap, &palette));
+        let displayed = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley.job.text.contains("layouts") && text.galley.job.text.contains("xsl1:")
+            }
+            _ => false,
+        });
+        let outpoint_displayed = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.job.text.contains("1:0:0"),
+            _ => false,
+        });
+        let coin_label_identifiable = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley.job.text.starts_with("1:0:0")
+                    && text.galley.job.text.ends_with("January")
+                    && !text.galley.elided
+            }
+            _ => false,
+        });
+        let expected_suffix = hex::encode(hash);
+        let address_not_elided = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley
+                    .job
+                    .text
+                    .contains(&format!("xsl1:{}", &expected_suffix[..2]))
+                    && text.galley.job.text.ends_with(&expected_suffix[57..])
+                    && text.galley.job.text.contains("layouts")
+                    && !text.galley.elided
+            }
+            _ => false,
+        });
+        let second_outpoint_count = output
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains("1:0:1"),
+                _ => false,
+            })
+            .count();
+        let long_outpoint_title_identifiable =
+            output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    text.galley.job.text.starts_with("123")
+                        && text.galley.job.text.contains("321")
+                        && text.galley.job.text.ends_with("ebruary")
+                        && !text.galley.elided
+                }
+                _ => false,
+            });
+        let wide_output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1800.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.tab_coins(ui, &snap, &palette),
+        );
+        let full_address = format!("xsl1:{}", expected_suffix);
+        let wide_shows_full_address = wide_output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley.job.text.contains(&full_address)
+                    && text.galley.job.text.contains(
+                        "Savings label with a deliberately long address tag for narrow layouts",
+                    )
+                    && !text.galley.elided
+            }
+            _ => false,
+        });
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        drop(app);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(displayed, "coin row should show its owning address label");
+        assert!(
+            outpoint_displayed,
+            "labeled coin row must preserve its outpoint"
+        );
+        assert!(
+            coin_label_identifiable && wide_shows_full_address,
+            "narrow coin label identifiable: {coin_label_identifiable}; wide full address visible: {wide_shows_full_address}"
+        );
+        assert!(
+            address_not_elided,
+            "address line must show the identifying prefix and suffix without elision"
+        );
+        assert_eq!(second_outpoint_count, 1, "outpoint must not be duplicated");
+        assert!(
+            long_outpoint_title_identifiable,
+            "a long outpoint must leave the coin label's distinctive suffix visible"
+        );
+    }
+
+    #[test]
     fn receive_preview_never_returns_change_address_and_skips_used() {
         let params = NetworkParams::for_network(Network::Devnet);
         let chain = ChainState::new_in_memory(params);
@@ -2801,11 +3026,16 @@ mod tests {
         let _ = fs::create_dir_all(&tmp_dir);
         let (mut wallet, _, path, lock) =
             wallet_store::create_wallet_locked(&tmp_dir, "hd", None).unwrap();
-        let addr0 = wallet.keys[0].address.clone();
         let hash0 = wallet.keys[0].addr_hash().unwrap();
+        wallet.set_label(wallet.keys[0].address.clone(), "Recent address label");
+        let addr0 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &hash0);
         let chg1 = wallet.try_next_change_address().unwrap();
         assert!(chg1.is_change());
-        let addr2 = wallet.try_next_receive_address().unwrap().address.clone();
+        let hash2 = wallet
+            .try_next_receive_address()
+            .unwrap()
+            .addr_hash()
+            .unwrap();
 
         let active = ActiveWallet {
             name: "hd".into(),
@@ -2830,12 +3060,85 @@ mod tests {
         let mut snap = UiSnapshot::default();
         let p0 = app.next_unused_receive_preview(&snap).unwrap();
         assert_eq!(p0.0, Some(0));
-        assert_eq!(p0.1, addr0);
+        assert_eq!(p0.1, format!("xsl1:{}", hex::encode(hash0)));
 
         snap.used_addr_hashes.insert(hash0);
         let p2 = app.next_unused_receive_preview(&snap).unwrap();
         assert_eq!(p2.0, Some(2));
-        assert_eq!(p2.1, addr2);
+        assert_eq!(p2.1, format!("xsl1:{}", hex::encode(hash2)));
+
+        app.ecash.receive_pocket = MoneyPocket::Saving;
+        let render = egui::Context::default();
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1800.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let output = render.run_ui(raw, |ui| app.tab_receive(ui, &snap, &palette));
+        let texts: Vec<&str> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Recent address label")),
+            "recent row keeps its label"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains(&addr0[..9])),
+            "recent row uses Bech32m: {texts:?}"
+        );
+
+        app.view.recv_legacy_format = true;
+        let legacy = app.next_unused_receive_preview(&snap).unwrap();
+        assert_eq!(legacy.0, Some(2));
+        assert_eq!(legacy.1, format!("xsl1:{}", hex::encode(hash2)));
+
+        // Both receive and change records must retain the same address payload
+        // in either presentation, for every supported network.
+        let keys = app
+            .active_wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wallet
+            .keys
+            .clone();
+        assert!(keys.iter().any(|key| key.is_change()));
+        for network in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            app.network = network;
+            for key in &keys {
+                app.view.recv_legacy_format = false;
+                let address = app.receive_key_display(key).unwrap();
+                let parsed = scruple::crypto::parse_address_for_network(&address, network).unwrap();
+                assert_eq!(
+                    parsed,
+                    (ADDR_VERSION_SQISIGN_L1, key.addr_hash().unwrap(), false)
+                );
+                app.view.recv_legacy_format = true;
+                assert_eq!(
+                    app.receive_key_display(key).as_deref(),
+                    Some(key.address.as_str())
+                );
+            }
+        }
+
+        app.network = Network::Devnet;
+        app.view.recv_legacy_format = false;
+        app.derive_next_receive(&snap.used_addr_hashes, true);
+        assert!(
+            app.status_msg
+                .as_ref()
+                .is_some_and(|(is_err, text, _)| !*is_err && text.contains("dxsl1p")),
+            "receive derivation notification should use the selected Bech32m format"
+        );
 
         app.snapshot_stop.store(true, Ordering::SeqCst);
         if let Some(h) = app.snapshot_handle.take() {
