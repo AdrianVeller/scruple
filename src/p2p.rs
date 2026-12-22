@@ -2573,9 +2573,29 @@ impl NodeContext {
         &self,
         block: Block,
     ) -> Result<(u64, bool, Vec<Hash32>, Vec<Transaction>), ChainError> {
-        let mut pow = self.p2p_pow.lock().unwrap();
+        // Phase 1 (brief `chain` lock only): run cheap header checks, duplicate check, and the
+        // `LowWorkSideBranch` gate BEFORE touching RandomX or locking `p2p_pow`.
+        let prepared = {
+            let chain = self.chain.lock().unwrap();
+            chain.prepare_block_pow(&block)?
+        };
+
+        // Phase 2 (holding ONLY `p2p_pow`, NEVER `chain`): verify RandomX PoW via
+        // `VerifiedPowCache` so RPC, mempool, and sync are never blocked on RandomX cache init.
+        let verified_pow = if let Some(ref item) = prepared {
+            let mut pow = self.p2p_pow.lock().unwrap();
+            match pow.verify_prepared(item) {
+                Ok(true) => Some((item.seed, item.entry.hash)),
+                Ok(false) => return Err(ChainError::InvalidPow),
+                Err(e) => return Err(ChainError::Pow(e)),
+            }
+        } else {
+            None
+        };
+
+        // Phase 3 (brief `chain` lock only): commit block reusing the verified `(seed, hash)` PoW.
         let mut chain = self.chain.lock().unwrap();
-        let (height, became_tip) = chain.add_block(block, &mut pow.engine)?;
+        let (height, became_tip) = chain.add_block_with_verified_pow(block, verified_pow, None)?;
         let confirmed = chain.take_confirmed_txids();
         let requeued = chain.take_reorg_requeued_txs();
         Ok((height, became_tip, confirmed, requeued))
@@ -4977,19 +4997,50 @@ fn handle_frame(
                     ctx.request_missing_blocks_from_session(session_id);
                 }
                 Err(ChainError::DuplicateBlock) => {
-                    if let Some(dup_h) = ctx.chain.lock().unwrap().header_height_of(&block_hash) {
+                    // Only credit IBD progress when we actually requested this block AND the
+                    // delivered body matches the stored header (prevents unsolicited 86-byte
+                    // empty-tx frames from resetting staller timeouts or spoofing `verified_height`).
+                    let known_header = ctx
+                        .chain
+                        .lock()
+                        .unwrap()
+                        .get_header_with_height(&block_hash);
+                    if let Some((dup_h, expected_hdr)) = known_header {
+                        let valid_body_shape = expected_hdr == block.header
+                            && !block.transactions.is_empty()
+                            && block.to_bytes().len() <= MAX_BLOCK_SIZE
+                            && Block::compute_merkle_root(&block.transactions)
+                                == block.header.merkle_root
+                            && {
+                                let mut seen = HashSet::with_capacity(block.transactions.len());
+                                block.transactions.iter().all(|t| seen.insert(t.txid()))
+                            };
+                        if !valid_body_shape {
+                            ctx.record_misbehavior(
+                                remote_ip,
+                                SCORE_INVALID_BLOCK,
+                                "invalid block body for known duplicate header",
+                            );
+                            return;
+                        }
                         let mut st = ctx.state.lock().unwrap();
-                        st.failed_block_peers.remove(&block_hash);
+                        if was_inflight {
+                            st.failed_block_peers.remove(&block_hash);
+                        }
                         if let Some(sess) = st.sessions.get_mut(&session_id) {
-                            sess.blocks_delivered = sess.blocks_delivered.saturating_add(1);
-                            sess.consecutive_inflight_timeouts = 0;
+                            if was_inflight {
+                                sess.blocks_delivered = sess.blocks_delivered.saturating_add(1);
+                                sess.consecutive_inflight_timeouts = 0;
+                            }
                             if dup_h > sess.verified_height {
                                 sess.verified_height = dup_h;
                                 sess.best_hash = block_hash;
                             }
                         }
                     }
-                    ctx.request_missing_blocks_from_session(session_id);
+                    if was_inflight {
+                        ctx.request_missing_blocks_from_session(session_id);
+                    }
                 }
                 Err(ChainError::LowWorkSideBranch { .. }) => {
                     // Deferred low-work side-branch block: ignore quietly without penalizing
@@ -5025,12 +5076,14 @@ fn handle_frame(
                             return;
                         }
                         let mut st = ctx.state.lock().unwrap();
-                        if let Some(sess) = st.sessions.get_mut(&session_id) {
-                            sess.blocks_delivered = sess.blocks_delivered.saturating_add(1);
-                            sess.consecutive_inflight_timeouts = 0;
-                            if hdr_height > sess.verified_height {
-                                sess.verified_height = hdr_height;
-                                sess.best_hash = block_hash;
+                        if was_inflight && !already_pending {
+                            if let Some(sess) = st.sessions.get_mut(&session_id) {
+                                sess.blocks_delivered = sess.blocks_delivered.saturating_add(1);
+                                sess.consecutive_inflight_timeouts = 0;
+                                if hdr_height > sess.verified_height {
+                                    sess.verified_height = hdr_height;
+                                    sess.best_hash = block_hash;
+                                }
                             }
                         }
                         st.buffer_pending_block(
@@ -5128,7 +5181,17 @@ fn handle_frame(
                     // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
                     match ChainState::verify_preverified_tx(&tx, spent_utxos, check_multisig_curves)
                     {
-                        Err(e) => (false, Err(e), Vec::new()),
+                        Err(e) => {
+                            if let ChainError::InvalidTx(ref msg) = e {
+                                if msg.starts_with("non-standard tx:") {
+                                    ctx.chain
+                                        .lock()
+                                        .unwrap()
+                                        .record_rejected_nonstandard(tx.wtxid(), msg);
+                                }
+                            }
+                            (false, Err(e), Vec::new())
+                        }
                         Ok(preverified) => {
                             // Phase 3 (brief lock): commit preverified tx (or record DSProof).
                             let mut chain = ctx.chain.lock().unwrap();
@@ -5248,7 +5311,17 @@ fn handle_frame(
                         check_multisig_curves,
                         shrink_checks,
                     ) {
-                        Err(e) => (false, Err(e), Vec::new()),
+                        Err(e) => {
+                            if let ChainError::InvalidTx(ref msg) = e {
+                                if msg.starts_with("non-standard tx:") {
+                                    ctx.chain
+                                        .lock()
+                                        .unwrap()
+                                        .record_rejected_nonstandard(bump.tx.wtxid(), msg);
+                                }
+                            }
+                            (false, Err(e), Vec::new())
+                        }
                         Ok(preverified) => {
                             // Phase 3 (brief lock): commit preverified bump (or record DSProof).
                             let mut chain = ctx.chain.lock().unwrap();
@@ -9970,5 +10043,159 @@ mod tests {
             vec![headers[1].block_hash(), headers[2].block_hash()]
         );
         assert!(pow.verified.last_use[&first_key] > first_use);
+    }
+
+    #[test]
+    fn low_work_side_branch_rejects_before_randomx_pow() {
+        let ctx = devnet_ctx(None);
+        let mut pow = RandomXEngine::new();
+        let miner = [0x44u8; 32];
+        let mut fork_parent_hash = [0u8; 32];
+        let mut fork_parent_ts = 0u64;
+        let mut expected_child_bits = 0u32;
+
+        {
+            let mut chain = ctx.chain.lock().unwrap();
+            let genesis_hdr = chain.get_header(&chain.tip_hash()).unwrap();
+            for h in 1..=10 {
+                let (blk, _, _) = chain.mine_one_block(miner, &mut pow).unwrap();
+                if h == 1 {
+                    fork_parent_hash = blk.header.block_hash();
+                    fork_parent_ts = blk.header.timestamp;
+                    expected_child_bits =
+                        next_target_bits(&chain.params, &[genesis_hdr.clone(), blk.header.clone()]);
+                }
+            }
+        }
+
+        // Construct an unmined (invalid-PoW!) side-branch block off height 1 (fork_depth = 9 > 6)
+        // with valid version, timestamp, and expected target_bits. It MUST fail with
+        // `LowWorkSideBranch` strictly BEFORE invoking RandomX (`p2p_pow.computed` stays empty).
+        let side_block = Block {
+            header: BlockHeader {
+                version: BLOCK_VERSION,
+                prev_hash: fork_parent_hash,
+                merkle_root: [0x99u8; 32],
+                timestamp: fork_parent_ts + 1,
+                target_bits: expected_child_bits,
+                nonce: 0,
+            },
+            transactions: Vec::new(),
+        };
+
+        ctx.p2p_pow.lock().unwrap().computed.clear();
+        let err = ctx
+            .add_block_raw(side_block)
+            .expect_err("deep low-work side branch must be rejected");
+        assert!(
+            matches!(err, ChainError::LowWorkSideBranch { fork_depth: 9 }),
+            "expected LowWorkSideBranch(9) before PoW check, got: {err:?}"
+        );
+        assert!(
+            ctx.p2p_pow.lock().unwrap().computed.is_empty(),
+            "LowWorkSideBranch must NEVER run RandomX PoW"
+        );
+    }
+
+    #[test]
+    fn unsolicited_duplicate_block_cannot_spoof_ibd_progress_or_bypass_body_check() {
+        let ctx = devnet_ctx(None);
+        let mut pow = RandomXEngine::new();
+        let miner = [0x55u8; 32];
+        let (tip_hash, real_block) = {
+            let mut chain = ctx.chain.lock().unwrap();
+            let _ = chain.mine_one_block(miner, &mut pow).unwrap();
+            let (blk, _, _) = chain.mine_one_block(miner, &mut pow).unwrap();
+            let h2 = blk.header.block_hash();
+            (h2, blk)
+        };
+
+        let remote_ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let session_id = 42u64;
+        let (_listener, peer_stream) = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let c = TcpStream::connect(addr).unwrap();
+            (l, c)
+        };
+        let (tx, _rx) = mpsc::sync_channel(16);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                session_id,
+                PeerSession {
+                    id: session_id,
+                    remote_addr: SocketAddr::new(remote_ip, 18333),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Inbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
+                    tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_block_bytes_window: (Instant::now(), 0),
+                    recent_served_blocks: HashMap::new(),
+                    unsolicited_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
+                    get_peers_window: (Instant::now(), 0),
+                    headers_window: (Instant::now(), 0),
+                    tx_window: (Instant::now(), 0),
+                    shutdown_stream: peer_stream,
+                    claimed_height: 0,
+                    verified_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                    inflight_timeouts: 0,
+                    consecutive_inflight_timeouts: 2,
+                    blocks_delivered: 0,
+                },
+            );
+        }
+
+        // 1. Unsolicited valid duplicate block (`was_inflight == false`) MUST NOT increment
+        //    `blocks_delivered` or reset `consecutive_inflight_timeouts` (staller eviction guard).
+        handle_frame(
+            &ctx,
+            session_id,
+            remote_ip,
+            MSG_BLOCK,
+            real_block.to_bytes(),
+        );
+        {
+            let mut st = ctx.state.lock().unwrap();
+            let sess = st.sessions.get(&session_id).unwrap();
+            assert_eq!(sess.blocks_delivered, 0);
+            assert_eq!(sess.consecutive_inflight_timeouts, 2);
+            assert!(!st.is_banned(remote_ip));
+        }
+
+        // 2. Unsolicited bogus 86-byte empty-txs duplicate block MUST incur `SCORE_INVALID_BLOCK`
+        //    (banning and disconnecting the peer immediately) and MUST NOT credit IBD progress.
+        let bogus_dup = Block {
+            header: real_block.header.clone(),
+            transactions: Vec::new(),
+        };
+        assert_eq!(bogus_dup.header.block_hash(), tip_hash);
+        handle_frame(&ctx, session_id, remote_ip, MSG_BLOCK, bogus_dup.to_bytes());
+        {
+            let mut st = ctx.state.lock().unwrap();
+            assert!(
+                st.is_banned(remote_ip),
+                "bogus empty-tx duplicate block must ban peer immediately"
+            );
+            assert!(
+                !st.sessions.contains_key(&session_id),
+                "banned peer session must be disconnected"
+            );
+        }
     }
 }

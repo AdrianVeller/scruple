@@ -21,8 +21,8 @@ pub use session::{
     EcashSession,
 };
 pub use storage::{
-    ecash_network_dir, ecash_root_dir, EcashDirLock, ACTIVITY_FILE, LOCK_FILE, META_FILE,
-    OUTGOING_FILE,
+    ecash_network_dir, ecash_root_dir, ecash_sidecar_dir, EcashDirLock, ACTIVITY_FILE, LOCK_FILE,
+    META_FILE, OUTGOING_FILE,
 };
 pub use token::{decode_token_preview, normalize_token_input};
 pub use types::{

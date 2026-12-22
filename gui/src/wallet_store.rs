@@ -262,11 +262,21 @@ pub fn save_wallet(wallet: &Wallet, path: &Path, passphrase: Option<&str>) -> Re
         .map_err(|e| e.to_string())
 }
 
-/// Remove a wallet file and its sidecar `.lock` file (caller must drop `WalletFileLock` first).
+/// Remove a wallet file, its sidecar `.lock` file, and its `.ecash/` sidecar directory
+/// (caller must drop `WalletFileLock` and any `EcashDirLock` first).
 pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|e| format!("{e}"))?;
     let lock_path = WalletFileLock::lock_path_for(path);
     let _ = fs::remove_file(lock_path);
+    let ecash_dir = scruple::ecash::ecash_sidecar_dir(path);
+    if ecash_dir.exists() {
+        fs::remove_dir_all(&ecash_dir).map_err(|e| {
+            format!(
+                "failed to remove eCash directory {}: {e}",
+                ecash_dir.display()
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -622,5 +632,41 @@ mod tests {
         assert_eq!(outcome.summary.matched_utxos, 2);
         assert_eq!(outcome.summary.total_balance, 2 * BLOCK_REWARD);
         assert!(!outcome.is_syncing());
+    }
+
+    #[test]
+    fn delete_wallet_files_removes_ecash_sidecar_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_gui_delete_ecash_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (_w, _phrase, wallet_path, lock) =
+            create_wallet_locked(&dir, "test_wallet", Some("test-passphrase")).unwrap();
+        drop(lock);
+
+        let ecash_net = scruple::ecash::ecash_network_dir(
+            &wallet_path,
+            "deadbeef0123",
+            scruple::params::Network::Mainnet,
+        );
+        fs::create_dir_all(&ecash_net).unwrap();
+        fs::write(ecash_net.join(scruple::ecash::META_FILE), b"{}").unwrap();
+        fs::write(ecash_net.join(scruple::ecash::ACTIVITY_FILE), b"[]").unwrap();
+        let ecash_sidecar = scruple::ecash::ecash_sidecar_dir(&wallet_path);
+        assert!(ecash_sidecar.exists());
+
+        delete_wallet_files(&wallet_path).expect("delete wallet and ecash sidecar");
+        assert!(!wallet_path.exists());
+        assert!(!WalletFileLock::lock_path_for(&wallet_path).exists());
+        assert!(
+            !ecash_sidecar.exists(),
+            "wallet deletion must also remove .ecash/ sidecar directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

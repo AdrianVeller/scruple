@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +38,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const WORKER_IDLE_RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
@@ -1832,6 +1833,58 @@ pub fn run_pool_miner(
 /// A dedicated worker-owner thread holds a single [`RandomXMiner`] instance across all jobs and
 /// reconnects so the 256 MB RandomX cache (or 2 GB Full-Memory dataset) is only rebuilt when the
 /// 2,048-block RandomX epoch seed rotates.
+/// Bounded single-slot latest-job mailbox replacing an unbounded `mpsc::channel`: rapid `Job`
+/// bursts during a multi-second RandomX dataset rebuild overwrite and cancel the previous queued
+/// job in O(1) memory instead of growing an unbounded backlog.
+struct LatestJobSlot {
+    state: Mutex<(Option<WorkerJob>, bool)>,
+    cv: Condvar,
+}
+
+impl LatestJobSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: WorkerJob) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(prev) = st.0.replace(job) {
+            prev.cancel.store(true, Ordering::SeqCst);
+        }
+        self.cv.notify_one();
+    }
+
+    fn take_timeout(&self, timeout: Duration) -> Result<Option<WorkerJob>, ()> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = st.0.take() {
+            return Ok(Some(job));
+        }
+        if st.1 {
+            return Err(());
+        }
+        let (mut st, _) = self.cv.wait_timeout(st, timeout).unwrap();
+        if let Some(job) = st.0.take() {
+            Ok(Some(job))
+        } else if st.1 {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.1 = true;
+        if let Some(prev) = st.0.take() {
+            prev.cancel.store(true, Ordering::SeqCst);
+        }
+        self.cv.notify_all();
+    }
+}
+
 pub fn run_pool_miner_with_telemetry(
     config: &PoolMineConfig,
     stop: Arc<AtomicBool>,
@@ -1882,7 +1935,8 @@ pub fn run_pool_miner_with_telemetry(
     let hash_counter = Arc::new(AtomicU64::new(0));
     let miner_done = Arc::new(AtomicBool::new(false));
     let live_share_diff = Arc::new(AtomicU64::new(0));
-    let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
+    let latest_job = Arc::new(LatestJobSlot::new());
+    let worker_idle_since: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let (share_tx, share_rx) = mpsc::sync_channel::<WorkerShareEvent>(BOUNDED_SHARE_QUEUE_CAP);
     let priority_blocks: Arc<Mutex<VecDeque<WorkerShareEvent>>> = Arc::new(Mutex::new(
         VecDeque::with_capacity(PRIORITY_BLOCK_QUEUE_CAP),
@@ -1897,6 +1951,8 @@ pub fn run_pool_miner_with_telemetry(
         let tel_w = Arc::clone(&telemetry);
         let best_w = Arc::clone(&telemetry.best_difficulty);
         let live_diff_w = Arc::clone(&live_share_diff);
+        let latest_job_w = Arc::clone(&latest_job);
+        let idle_since_w = Arc::clone(&worker_idle_since);
         let share_out = share_tx;
         let idle_config = config.idle;
         let prio_out = Arc::clone(&priority_blocks);
@@ -1905,20 +1961,15 @@ pub fn run_pool_miner_with_telemetry(
             rx_miner.set_idle_gate(idle_config.map(crate::idle::IdleGate::start));
             let mut last_seed: Option<Hash32> = None;
             while !stop_w.load(Ordering::Relaxed) && !done_w.load(Ordering::Relaxed) {
-                let first_job = match job_rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(j) => j,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let job = match latest_job_w.take_timeout(Duration::from_millis(200)) {
+                    Ok(Some(j)) => j,
+                    Ok(None) => continue,
+                    Err(()) => break,
                 };
-                // If multiple jobs queued while preparing, skip straight to the newest one.
-                let mut job = first_job;
-                while let Ok(newer) = job_rx.try_recv() {
-                    job.cancel.store(true, Ordering::SeqCst);
-                    job = newer;
-                }
                 if job.cancel.load(Ordering::Acquire) || stop_w.load(Ordering::Relaxed) {
                     continue;
                 }
+                *idle_since_w.lock().unwrap() = None;
 
                 if last_seed != Some(job.seed) {
                     if mode == RandomXMode::FullMemory {
@@ -1978,6 +2029,7 @@ pub fn run_pool_miner_with_telemetry(
                             && !done_w.load(Ordering::Relaxed)
                             && !job.cancel.load(Ordering::Acquire) =>
                     {
+                        *idle_since_w.lock().unwrap() = Some(Instant::now());
                         eprintln!(
                             "[pool-miner] warning: worker exhausted assigned nonce slice {}..={} on job {} before a new job arrived",
                             job.nonce_start,
@@ -2083,6 +2135,7 @@ pub fn run_pool_miner_with_telemetry(
 
         let connected_at = Instant::now();
         let mut last_rx = Instant::now();
+        *worker_idle_since.lock().unwrap() = None;
         let mut welcomed = false;
         let mut sent_initial_hps_ping = false;
         let mut last_ping = Instant::now();
@@ -2096,9 +2149,21 @@ pub fn run_pool_miner_with_telemetry(
             for _ in 0..32 {
                 match ws.read() {
                     Ok(Message::Text(txt)) => {
-                        last_rx = Instant::now();
-                        match serde_json::from_str::<PoolServerMsg>(&txt) {
-                            Ok(PoolServerMsg::Welcome {
+                        let parsed = match serde_json::from_str::<PoolServerMsg>(&txt) {
+                            Ok(msg) => {
+                                last_rx = Instant::now();
+                                msg
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[pool-miner] malformed pool frame: {}",
+                                    pool_log_str(&e.to_string())
+                                );
+                                continue;
+                            }
+                        };
+                        match parsed {
+                            PoolServerMsg::Welcome {
                                 protocol,
                                 pool_name,
                                 network,
@@ -2107,7 +2172,7 @@ pub fn run_pool_miner_with_telemetry(
                                 min_payout_grains,
                                 worker_id,
                                 share_difficulty,
-                            }) => {
+                            } => {
                                 if protocol != PROTOCOL_VERSION {
                                     let err = format!(
                                         "unsupported pool protocol {:?} (expected {PROTOCOL_VERSION:?})",
@@ -2161,7 +2226,7 @@ pub fn run_pool_miner_with_telemetry(
                                     s.last_error = None;
                                 });
                             }
-                            Ok(msg @ PoolServerMsg::Job { .. }) => {
+                            msg @ PoolServerMsg::Job { .. } => {
                                 if !welcomed {
                                     eprintln!(
                                         "[pool-miner] ignoring Job received before Welcome handshake"
@@ -2213,7 +2278,8 @@ pub fn run_pool_miner_with_telemetry(
                                             }
                                             *guard = Some(Arc::clone(&job.cancel));
                                             drop(guard);
-                                            let _ = job_tx.send(job);
+                                            *worker_idle_since.lock().unwrap() = None;
+                                            latest_job.push(job);
                                         }
                                     }
                                     Err(e) => {
@@ -2225,7 +2291,7 @@ pub fn run_pool_miner_with_telemetry(
                                     }
                                 }
                             }
-                            Ok(PoolServerMsg::SetDifficulty { share_difficulty }) => {
+                            PoolServerMsg::SetDifficulty { share_difficulty } => {
                                 if !welcomed {
                                     continue;
                                 }
@@ -2234,7 +2300,7 @@ pub fn run_pool_miner_with_telemetry(
                                     telemetry.update(|s| s.share_difficulty = share_difficulty);
                                 }
                             }
-                            Ok(PoolServerMsg::ShareAck {
+                            PoolServerMsg::ShareAck {
                                 accepted,
                                 block_found,
                                 share_difficulty,
@@ -2244,7 +2310,7 @@ pub fn run_pool_miner_with_telemetry(
                                 rejected_shares,
                                 reason,
                                 ..
-                            }) => {
+                            } => {
                                 if !welcomed {
                                     continue;
                                 }
@@ -2298,12 +2364,12 @@ pub fn run_pool_miner_with_telemetry(
                                     }
                                 });
                             }
-                            Ok(PoolServerMsg::Pong {
+                            PoolServerMsg::Pong {
                                 pool_hps,
                                 workers,
                                 pending_grains,
                                 ..
-                            }) => {
+                            } => {
                                 if !welcomed {
                                     continue;
                                 }
@@ -2320,7 +2386,7 @@ pub fn run_pool_miner_with_telemetry(
                                     }
                                 });
                             }
-                            Ok(PoolServerMsg::Error { code, message }) => {
+                            PoolServerMsg::Error { code, message } => {
                                 eprintln!("{}", format_pool_server_error_log(&code, &message));
                                 telemetry.update(|s| {
                                     s.last_error = Some(sanitize_pool_display_str(
@@ -2329,26 +2395,18 @@ pub fn run_pool_miner_with_telemetry(
                                     ));
                                 });
                             }
-                            Err(e) => {
-                                eprintln!(
-                                    "[pool-miner] malformed pool frame: {}",
-                                    pool_log_str(&e.to_string())
-                                );
-                            }
                         }
                     }
                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                        // `tungstenite` automatically queues Pong replies on Ping; flush when needed.
-                        last_rx = Instant::now();
+                        // `tungstenite` automatically queues Pong replies on Ping; flush when needed,
+                        // but do NOT reset `last_rx` so transport keepalives cannot mask a stalled pool.
                         let _ = ws.flush();
                     }
                     Ok(Message::Close(_)) => {
                         telemetry.update(|s| s.last_error = Some("pool closed connection".into()));
                         break 'session;
                     }
-                    Ok(_) => {
-                        last_rx = Instant::now();
-                    }
+                    Ok(_) => {}
                     Err(ref e) if is_would_block_ws(e) => break,
                     Err(e) => {
                         telemetry.update(|s| s.last_error = Some(format!("WS read error: {e}")));
@@ -2364,6 +2422,17 @@ pub fn run_pool_miner_with_telemetry(
             if last_rx.elapsed() >= IDLE_READ_TIMEOUT {
                 telemetry
                     .update(|s| s.last_error = Some("pool connection timed out (idle)".into()));
+                break 'session;
+            }
+            if worker_idle_since
+                .lock()
+                .unwrap()
+                .is_some_and(|since| since.elapsed() >= WORKER_IDLE_RECONNECT_TIMEOUT)
+            {
+                telemetry.update(|s| {
+                    s.last_error =
+                        Some("pool worker idle after nonce exhaustion; reconnecting".into());
+                });
                 break 'session;
             }
 
@@ -2489,7 +2558,7 @@ pub fn run_pool_miner_with_telemetry(
     }
     miner_done.store(true, Ordering::SeqCst);
     telemetry.update(|s| s.connected = false);
-    drop(job_tx);
+    latest_job.close();
     let _ = worker_thread.join();
     let _ = sampler_thread.join();
 
@@ -3870,5 +3939,52 @@ mod tests {
         }
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn latest_job_slot_overwrites_and_cancels_superseded_jobs_in_o1_memory() {
+        let slot = LatestJobSlot::new();
+        let mut cancels = Vec::new();
+        for i in 0..100u64 {
+            let cancel = Arc::new(AtomicBool::new(false));
+            cancels.push(Arc::clone(&cancel));
+            slot.push(WorkerJob {
+                job_id: format!("job-{i}"),
+                header_hex: String::new(),
+                seed: [i as u8; 32],
+                header: BlockHeader {
+                    version: 1,
+                    prev_hash: [0u8; 32],
+                    merkle_root: [0u8; 32],
+                    timestamp: 1,
+                    target_bits: 0x200f_ffff,
+                    nonce: 0,
+                },
+                nonce_start: i,
+                nonce_end: i + 10,
+                share_target: U256::MAX,
+                share_difficulty: 1,
+                net_target: U256::ONE,
+                cancel,
+            });
+        }
+        // Every superseded job must be marked cancelled immediately on overwrite.
+        for (idx, c) in cancels[..99].iter().enumerate() {
+            assert!(c.load(Ordering::Acquire), "job {idx} should be cancelled");
+        }
+        assert!(!cancels[99].load(Ordering::Acquire));
+
+        let taken = slot
+            .take_timeout(Duration::from_millis(50))
+            .unwrap()
+            .expect("latest job must be returned");
+        assert_eq!(taken.job_id, "job-99");
+        assert!(slot
+            .take_timeout(Duration::from_millis(10))
+            .unwrap()
+            .is_none());
+
+        slot.close();
+        assert!(slot.take_timeout(Duration::from_millis(10)).is_err());
     }
 }
