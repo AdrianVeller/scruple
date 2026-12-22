@@ -122,21 +122,23 @@ fn fake_multisig_cosigner_inscription_blocked_in_mempool_but_consensus_compatibl
     tx.auth
         .push(TxAuth::multisig(1, pubkeys, vec![(real_idx, sig)]));
 
-    // 0. Forged signature on the same 1-of-15 fake-pubkey tx MUST fail with a signature error
-    //    (which triggers P2P ban) rather than a non-standard policy error.
+    // 0. Non-signing cosigner curve policy MUST run before `verify_tx_sigs` so an attacker
+    //    cannot pack many valid SQIsign signatures alongside one invalid cosigner pubkey to
+    //    amplify CPU load with zero ban score (BBH-2026-1-000181). Replays hit the bounded
+    //    rejected non-standard cache in `preflight_mempool_tx` with zero crypto work.
     let mut forged_tx = tx.clone();
     if let TxAuth::Multisig { ref mut sigs, .. } = forged_tx.auth[0] {
         sigs[0].1[0] ^= 0xff;
     }
     let forged_err = chain
         .add_to_mempool(forged_tx)
-        .expect_err("forged multisig sig must fail signature verification");
+        .expect_err("fake-pubkey multisig must be rejected before signature verification");
     match forged_err {
         ChainError::InvalidTx(msg) => assert!(
-            msg.contains("SQIsign multisig verification failed"),
-            "expected signature verification failure before policy check, got: {msg}"
+            msg.starts_with("non-standard tx:") && msg.contains("invalid SQIsign curve"),
+            "expected non-standard curve rejection before signature check, got: {msg}"
         ),
-        other => panic!("expected InvalidTx(SQIsign multisig verification failed), got {other:?}"),
+        other => panic!("expected InvalidTx(non-standard tx: ...), got {other:?}"),
     }
 
     // 1. Standard mempool admission MUST reject the fake cosigner pubkeys as non-standard.
@@ -433,4 +435,131 @@ fn rbf_bump_64_output_tx_refuses_large_extra_input_burn_and_uses_small_utxo_when
         .expect("valid 64-output RBF bump must replace original in mempool");
     assert_eq!(replaced, vec![old_txid]);
     assert!(chain.mempool_contains(&new_txid));
+}
+
+#[test]
+fn bbh_000181_rbf_bump_and_nonstandard_multisig_preflight_short_circuit_replays() {
+    let params = devnet_params();
+    let mut pow = RandomXEngine::new();
+    let mut chain = ChainState::new_in_memory(params);
+    let (mut sender, _) = Wallet::create_new();
+    let sender_addr = sender.keys[0].addr_hash().unwrap();
+    let (recip_a, _) = Wallet::create_new();
+    let (recip_b, _) = Wallet::create_new();
+    let recip_a_addr = recip_a.keys[0].addr_hash().unwrap();
+    let recip_b_addr = recip_b.keys[0].addr_hash().unwrap();
+
+    // --- Vector A: unauthorized MSG_TX_BUMP replay must short-circuit after DSProof recorded ---
+    chain.mine_one_block(sender_addr, &mut pow).unwrap();
+    for _ in 0..params.coinbase_maturity {
+        chain.mine_one_block(recip_a_addr, &mut pow).unwrap();
+    }
+    let utxos = chain.utxos_for_addresses(&[sender_addr]);
+    let (op, utxo) = utxos[0].clone();
+    let (t1, _) = sender
+        .build_and_sign_tx_coin_control(
+            &[(op, utxo.clone())],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_a_addr,
+            Some(utxo.output.amount - 10_000),
+            MIN_RELAY_FEE_PER_BYTE,
+            None,
+            |_| false,
+        )
+        .unwrap();
+    chain.add_to_mempool(t1).unwrap();
+
+    // Conflicting tx redirecting payment to recip_b with higher fee & no shrink proof.
+    let (t2, _) = sender
+        .build_and_sign_tx_coin_control(
+            &[(op, utxo)],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_b_addr,
+            Some(scruple::params::BLOCK_REWARD - 30_000),
+            MIN_RELAY_FEE_PER_BYTE + 5,
+            None,
+            |_| false,
+        )
+        .unwrap();
+    let bad_bump = TxBump {
+        tx: t2,
+        shrink_proofs: Vec::new(),
+    };
+
+    // First preflight returns NeedsVerify so the node can record a 0-conf DSProof.
+    assert!(matches!(
+        chain.preflight_rbf_bump(&bad_bump),
+        Ok(scruple::chain::RbfBumpPreflight::NeedsVerify { .. })
+    ));
+    // Committing rejects the unauthorized bump AND records the DSProof on `op`.
+    assert!(chain.add_rbf_bump(bad_bump.clone()).is_err());
+    assert!(!chain.take_pending_dsproofs().is_empty());
+
+    // Subsequent replays MUST short-circuit in `preflight_rbf_bump` with Err (0 SQIsign work).
+    let replay_res = chain.preflight_rbf_bump(&bad_bump);
+    assert!(
+        matches!(replay_res, Err(ChainError::InvalidTx(_))),
+        "replayed unauthorized RBF bump must short-circuit after DSProof recorded, got: {replay_res:?}"
+    );
+
+    // --- Vector B: non-standard multisig pubkey cached across wtxid & mutated outputs, cleared on tip ---
+    let (real_pk, real_sk) = generate_keypair_from_seed([0x77u8; 32]);
+    let mut bad_pk = [0u8; 83];
+    bad_pk[0] = 0xDE;
+    bad_pk[1] = 0xAD;
+    let mut pubkeys = vec![real_pk, bad_pk];
+    pubkeys.sort();
+    let real_idx = pubkeys.iter().position(|pk| pk == &real_pk).unwrap() as u8;
+    let vault_hash = multisig_address_hash(1, &pubkeys).unwrap();
+
+    chain
+        .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, vault_hash, &mut pow)
+        .unwrap();
+    for _ in 0..params.coinbase_maturity {
+        chain.mine_one_block(recip_a_addr, &mut pow).unwrap();
+    }
+    let (v_op, v_utxo) = chain.utxos_for_addresses(&[vault_hash])[0].clone();
+
+    let make_bad_ms_tx = |fee: u64| {
+        let mut tx = Transaction {
+            coinbase_height: None,
+            inputs: vec![v_op],
+            outputs: vec![Output::new_v1(recip_a_addr, v_utxo.output.amount - fee)],
+            auth: Vec::new(),
+        };
+        let sighash = tx.sighash(std::slice::from_ref(&v_utxo));
+        let sig = sign_message(&real_sk, &sighash).unwrap();
+        tx.auth
+            .push(TxAuth::multisig(1, pubkeys.clone(), vec![(real_idx, sig)]));
+        tx
+    };
+
+    let ms_tx1 = make_bad_ms_tx(10_000);
+    // First sight runs off-lock verification (curve check before sig check), rejects & records cache.
+    let err1 = chain
+        .add_to_mempool(ms_tx1.clone())
+        .expect_err("non-standard multisig must be rejected");
+    assert!(matches!(err1, ChainError::InvalidTx(ref m) if m.starts_with("non-standard tx:")));
+
+    // Exact wtxid replay MUST short-circuit in `preflight_mempool_tx` without `NeedsVerify`.
+    assert!(matches!(
+        chain.preflight_mempool_tx(&ms_tx1),
+        Err(ChainError::InvalidTx(ref m)) if m.starts_with("non-standard tx:")
+    ));
+
+    // Even a mutated output (different txid & wtxid) spending the same bad multisig UTXO MUST
+    // short-circuit in `preflight_mempool_tx` via `rejected_nonstandard_multisig_addrs`.
+    let ms_tx2 = make_bad_ms_tx(12_000);
+    assert_ne!(ms_tx1.wtxid(), ms_tx2.wtxid());
+    assert!(matches!(
+        chain.preflight_mempool_tx(&ms_tx2),
+        Err(ChainError::InvalidTx(ref m)) if m.starts_with("non-standard tx:")
+    ));
+
+    // Advancing the tip clears the non-standard caches.
+    chain.mine_one_block(recip_a_addr, &mut pow).unwrap();
+    assert!(matches!(
+        chain.preflight_mempool_tx(&ms_tx2),
+        Ok(scruple::chain::MempoolTxPreflight::NeedsVerify { .. })
+    ));
 }

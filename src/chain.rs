@@ -14,10 +14,11 @@ use crate::crypto::{
     CryptoError, Hash32,
 };
 use crate::params::{
-    is_supported_addr_version, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION,
-    CONSENSUS_MIN_OUTPUT, DEFAULT_MEMPOOL_TTL_SECS, DUST_FLOOR, LWMA_WINDOW, MAX_BLOCK_SIZE,
-    MAX_FUTURE_BLOCK_TIME, MAX_MEMPOOL_BYTES, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS,
-    MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
+    is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, CONSENSUS_MIN_OUTPUT,
+    DEFAULT_MEMPOOL_TTL_SECS, DUST_FLOOR, LWMA_WINDOW, MAX_BLOCK_SIZE, MAX_FUTURE_BLOCK_TIME,
+    MAX_MEMPOOL_BYTES, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE,
+    MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::pow::{
     genesis_randomx_seed, next_target_bits, randomx_seed_height, work_from_bits, RandomXEngine,
@@ -54,6 +55,14 @@ const MAX_PENDING_DSPROOFS: usize = 1_024;
 /// Maximum number of legitimately superseded FSS-RBF ancestor txids tracked to prevent
 /// late-arriving pre-RBF transactions or stale DSProofs from falsely poisoning bumped txs.
 const MAX_RBF_SUPERSEDED: usize = 8_192;
+
+/// Bounded cache of rejected non-standard `wtxid`s (cleared on active tip change) so replayed
+/// non-standard transactions never re-run off-lock cryptographic verification.
+const MAX_REJECTED_NONSTANDARD_WTXIDS: usize = 4_096;
+
+/// Bounded cache of multisig `addr_hash`es proven to contain a non-supersingular cosigner pubkey
+/// (cleared on active tip change) so mutated spends of the same UTXO short-circuit in O(1).
+const MAX_REJECTED_NONSTANDARD_MULTISIG_ADDRS: usize = 4_096;
 
 /// Maximum number of distinct alternate (`wtxid`) SQIsign witnesses verified for a single
 /// already-admitted mempool `txid`. Caps non-SUF-CMA malleation replay (including auxiliary
@@ -445,9 +454,15 @@ pub struct ChainState {
     pending_dsproofs: Vec<DoubleSpendProof>,
     rbf_superseded: HashSet<Hash32>,
     rbf_superseded_order: VecDeque<Hash32>,
+    rejected_nonstandard_wtxids: HashSet<Hash32>,
+    rejected_nonstandard_wtxid_order: VecDeque<Hash32>,
+    rejected_nonstandard_multisig_addrs: HashSet<Hash32>,
+    rejected_nonstandard_multisig_addr_order: VecDeque<Hash32>,
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
+    #[cfg(test)]
+    pub(crate) find_reorg_path_calls: AtomicU64,
 }
 
 impl ChainState {
@@ -601,9 +616,15 @@ impl ChainState {
             pending_dsproofs: Vec::new(),
             rbf_superseded: HashSet::new(),
             rbf_superseded_order: VecDeque::new(),
+            rejected_nonstandard_wtxids: HashSet::new(),
+            rejected_nonstandard_wtxid_order: VecDeque::new(),
+            rejected_nonstandard_multisig_addrs: HashSet::new(),
+            rejected_nonstandard_multisig_addr_order: VecDeque::new(),
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
+            #[cfg(test)]
+            find_reorg_path_calls: AtomicU64::new(0),
         })
     }
 
@@ -1976,18 +1997,16 @@ impl ChainState {
         times[times.len() / 2]
     }
 
-    fn validate_header_against_parent(
+    /// Cheap, zero-RandomX header validation against an already-loaded parent header: checks
+    /// version, MTP-11 & max-future timestamps, LWMA difficulty, cumulative work, and RandomX seed.
+    fn validate_header_cheap_against_parent(
         &self,
         header: &BlockHeader,
-        pow: &mut RandomXEngine,
-    ) -> Result<(u64, U256), ChainError> {
+        parent: &StoredHeaderEntry,
+    ) -> Result<(u64, U256, Hash32), ChainError> {
         if header.version != BLOCK_VERSION {
             return Err(ChainError::BadVersion(header.version));
         }
-        let parent = self
-            .store
-            .get_header_entry(&header.prev_hash)?
-            .ok_or(ChainError::UnknownParent)?;
         let height = parent.height + 1;
 
         // Timestamp checks: strictly greater than MTP-11, and not too far in the future.
@@ -2016,14 +2035,29 @@ impl ChainState {
             });
         }
 
-        // RandomX PoW check.
+        let block_work = work_from_bits(header.target_bits)?;
+        let cum_work = parent.cum_work.saturating_add(block_work);
         let seed = self.randomx_seed_for(height, parent.hash);
+        Ok((height, cum_work, seed))
+    }
+
+    fn validate_header_against_parent(
+        &self,
+        header: &BlockHeader,
+        pow: &mut RandomXEngine,
+    ) -> Result<(u64, U256), ChainError> {
+        let parent = self
+            .store
+            .get_header_entry(&header.prev_hash)?
+            .ok_or(ChainError::UnknownParent)?;
+        let (height, cum_work, seed) =
+            self.validate_header_cheap_against_parent(header, &parent)?;
+
+        // RandomX PoW check.
         if !pow.verify_header(seed, header)? {
             return Err(ChainError::InvalidPow);
         }
 
-        let block_work = work_from_bits(header.target_bits)?;
-        let cum_work = parent.cum_work.saturating_add(block_work);
         Ok((height, cum_work))
     }
 
@@ -2070,6 +2104,9 @@ impl ChainState {
         &self,
         parent_hash: Hash32,
     ) -> Result<(u64, Vec<Hash32>, Vec<Hash32>), ChainError> {
+        #[cfg(test)]
+        self.find_reorg_path_calls.fetch_add(1, Ordering::SeqCst);
+
         // Walk back from `parent_hash` until hitting a block on `ACTIVE_HEIGHT_TABLE`.
         let mut side_rev = Vec::new();
         let mut cursor = parent_hash;
@@ -2423,8 +2460,10 @@ impl ChainState {
     /// verifies that every **non-signing** cosigner public key encodes a valid SQIsign Level 1
     /// supersingular curve with canonical `hint_pk` and full `E[2^f]` torsion basis.
     ///
-    /// Must run **after** `verify_tx_sigs` so forged-signature spam is rejected (and banned) first
-    /// and the `M` signing pubkeys (already verified by `verify_tx_sigs`) are not checked twice.
+    /// Runs **before** `verify_tx_sigs` so an attacker cannot pack a 100 KB transaction full of
+    /// valid SQIsign signatures alongside one invalid non-signing cosigner pubkey to amplify CPU
+    /// load with zero ban score. Rejected `wtxid`s and offending multisig `addr_hash`es are also
+    /// cached in bounded tip-scoped sets so replays short-circuit with zero cryptographic work.
     fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
         for a in &tx.auth {
             if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
@@ -2437,13 +2476,61 @@ impl ChainState {
                     }
                     validate_public_key_curve(pk).map_err(|_| {
                         ChainError::InvalidTx(format!(
-                            "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx}"
+                            "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx} for {}",
+                            hex::encode(a.addr_hash())
                         ))
                     })?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Record a rejected non-standard transaction (`wtxid` and, when applicable, offending
+    /// multisig `addr_hash`) in bounded caches cleared on tip change.
+    pub fn record_rejected_nonstandard(&mut self, wtxid: Hash32, err_msg: &str) {
+        if !err_msg.starts_with("non-standard tx:") {
+            return;
+        }
+        if self.rejected_nonstandard_wtxids.insert(wtxid) {
+            self.rejected_nonstandard_wtxid_order.push_back(wtxid);
+            while self.rejected_nonstandard_wtxid_order.len() > MAX_REJECTED_NONSTANDARD_WTXIDS {
+                if let Some(old) = self.rejected_nonstandard_wtxid_order.pop_front() {
+                    self.rejected_nonstandard_wtxids.remove(&old);
+                }
+            }
+        }
+        if let Some(hex_part) = err_msg.rsplit(" for ").next() {
+            if hex_part.len() == 64 {
+                if let Ok(bytes) = hex::decode(hex_part) {
+                    if let Ok(addr_hash) = Hash32::try_from(bytes.as_slice()) {
+                        if self.rejected_nonstandard_multisig_addrs.insert(addr_hash) {
+                            self.rejected_nonstandard_multisig_addr_order
+                                .push_back(addr_hash);
+                            while self.rejected_nonstandard_multisig_addr_order.len()
+                                > MAX_REJECTED_NONSTANDARD_MULTISIG_ADDRS
+                            {
+                                if let Some(old) =
+                                    self.rejected_nonstandard_multisig_addr_order.pop_front()
+                                {
+                                    self.rejected_nonstandard_multisig_addrs.remove(&old);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_cached_nonstandard_multisig(&self, spent_utxos: &[Utxo]) -> bool {
+        !self.rejected_nonstandard_multisig_addrs.is_empty()
+            && spent_utxos.iter().any(|u| {
+                u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    && self
+                        .rejected_nonstandard_multisig_addrs
+                        .contains(&u.output.addr_hash)
+            })
     }
 
     /// Verify a single `TxAuth` entry (`SingleSig` or `Multisig`) against an arbitrary 32-byte digest.
@@ -2475,6 +2562,11 @@ impl ChainState {
     pub fn preflight_mempool_tx(&self, tx: &Transaction) -> Result<MempoolTxPreflight, ChainError> {
         let txid = tx.txid();
         let wtxid = tx.wtxid();
+        if self.rejected_nonstandard_wtxids.contains(&wtxid) {
+            return Err(ChainError::InvalidTx(
+                "non-standard tx: cached rejected transaction".into(),
+            ));
+        }
         if let Some(existing) = self.mempool.get(&txid) {
             if existing.tx == *tx || existing.verified_alt_wtxids.contains(&wtxid) {
                 return Ok(MempoolTxPreflight::AlreadyKnown {
@@ -2539,6 +2631,11 @@ impl ChainState {
             Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
+        if self.has_cached_nonstandard_multisig(&spent_utxos) {
+            return Err(ChainError::InvalidTx(
+                "non-standard tx: cached invalid multisig cosigner curve".into(),
+            ));
+        }
         Self::check_mempool_policy(tx)?;
         let min_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
         if fee < min_fee {
@@ -2570,10 +2667,10 @@ impl ChainState {
             ));
         }
         Self::check_mempool_sig_hints(tx)?;
-        Self::verify_tx_sigs(tx, &spent_utxos)?;
         if check_multisig_curves {
             Self::check_mempool_multisig_pubkeys(tx)?;
         }
+        Self::verify_tx_sigs(tx, &spent_utxos)?;
         Ok(PreverifiedTx {
             wtxid: tx.wtxid(),
             spent_utxos,
@@ -2729,6 +2826,11 @@ impl ChainState {
         }
         let new_txid = bump.tx.txid();
         let new_wtxid = bump.tx.wtxid();
+        if self.rejected_nonstandard_wtxids.contains(&new_wtxid) {
+            return Err(ChainError::InvalidTx(
+                "non-standard tx: cached rejected transaction".into(),
+            ));
+        }
         if let Some(existing) = self.mempool.get(&new_txid) {
             if existing.tx == bump.tx || existing.verified_alt_wtxids.contains(&new_wtxid) {
                 return Ok(RbfBumpPreflight::AlreadyKnown {
@@ -2754,10 +2856,12 @@ impl ChainState {
             });
         }
 
+        let mut conflicts: Vec<(OutPoint, Hash32)> = Vec::new();
         let mut conflicted_ids: Vec<Hash32> = Vec::new();
         let mut conflicted_set: HashSet<Hash32> = HashSet::new();
         for op in &bump.tx.inputs {
             if let Some(&old_id) = self.mempool_spent.get(op) {
+                conflicts.push((*op, old_id));
                 if conflicted_set.insert(old_id) {
                     conflicted_ids.push(old_id);
                 }
@@ -2781,7 +2885,23 @@ impl ChainState {
 
         let plan = self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids)?;
         let missing_or_bad_shrink = plan.first_shrink_err.is_some();
-        if !missing_or_bad_shrink {
+        if missing_or_bad_shrink {
+            // Mirror `preflight_mempool_tx`: when this unauthorized bump was already superseded
+            // or every affected conflicted outpoint already has a recorded 0-conf DSProof, reject
+            // immediately without burning off-lock SQIsign verification on unpenalized replays.
+            let all_unauthorized_dsproofed = conflicts
+                .iter()
+                .filter(|(_, orig)| plan.unauthorized_old_ids.contains(orig))
+                .all(|(op, _)| self.dsproofs.contains_key(op));
+            if self.rbf_superseded.contains(&new_txid) || all_unauthorized_dsproofed {
+                return Err(plan.first_shrink_err.unwrap());
+            }
+        } else {
+            if self.has_cached_nonstandard_multisig(&plan.spent_utxos) {
+                return Err(ChainError::InvalidTx(
+                    "non-standard tx: cached invalid multisig cosigner curve".into(),
+                ));
+            }
             let bytes_after_conflicts = self.mempool_bytes.saturating_sub(plan.sum_old_bytes);
             let _ = self.plan_mempool_evictions(
                 plan.size,
@@ -3137,11 +3257,16 @@ impl ChainState {
         let pv_matches = preverified
             .as_ref()
             .filter(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent_utxos);
+        if !pv_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+            if let Err(e) = Self::check_mempool_multisig_pubkeys(&tx) {
+                if let ChainError::InvalidTx(ref msg) = e {
+                    self.record_rejected_nonstandard(wtxid, msg);
+                }
+                return Err(e);
+            }
+        }
         if pv_matches.is_none() {
             Self::verify_tx_sigs(&tx, &spent_utxos)?;
-        }
-        if !pv_matches.is_some_and(|pv| pv.multisig_curves_checked) {
-            Self::check_mempool_multisig_pubkeys(&tx)?;
         }
 
         for vid in to_evict {
@@ -3340,11 +3465,16 @@ impl ChainState {
         Self::check_mempool_sig_hints(&bump.tx)?;
         let pv_tx_matches =
             preverified_tx.filter(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent_utxos);
+        if !pv_tx_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+            if let Err(e) = Self::check_mempool_multisig_pubkeys(&bump.tx) {
+                if let ChainError::InvalidTx(ref msg) = e {
+                    self.record_rejected_nonstandard(new_wtxid, msg);
+                }
+                return Err(e);
+            }
+        }
         if pv_tx_matches.is_none() {
             Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
-        }
-        if !pv_tx_matches.is_some_and(|pv| pv.multisig_curves_checked) {
-            Self::check_mempool_multisig_pubkeys(&bump.tx)?;
         }
 
         // 5. Atomically remove replaced conflicted entries and any capacity evictions, then insert `new_tx`.
@@ -3452,6 +3582,180 @@ impl ChainState {
     // Block connection & undo-log reorg engine
     // -----------------------------------------------------------------------
 
+    /// Strictly O(1)-bounded pre-PoW side-branch gate (at most `MAX_SHALLOW_SIDE_BRANCH_DEPTH`
+    /// ancestor lookups, ZERO `find_reorg_path` rollback-vector scans).
+    ///
+    /// Rejects deep or non-competitive low-work side branches BEFORE running RandomX PoW,
+    /// Merkle root hashing, or `find_reorg_path`, preventing an attacker from forcing either
+    /// RandomX cache thrashing OR O(chain_height) datastore scans under the global chain mutex.
+    fn check_side_branch_pre_pow_gate(
+        &self,
+        hash: Hash32,
+        parent: &StoredHeaderEntry,
+        height: u64,
+        cum_work: U256,
+    ) -> Result<(), ChainError> {
+        if parent.hash == self.tip_hash() {
+            return Ok(());
+        }
+        if cum_work > self.tip_entry.cum_work {
+            return Ok(());
+        }
+        let on_heavier_best_header_chain = self.best_header_entry.cum_work
+            > self.tip_entry.cum_work
+            && self
+                .store
+                .get_best_header_hash_at(height)?
+                .is_some_and(|h| h == hash);
+        if on_heavier_best_header_chain {
+            return Ok(());
+        }
+
+        // Non-winning side branch not on a heavier PoW-verified header chain: it can ONLY be
+        // accepted if it falls within the shallow competitive window (fork_depth <= 6, side_len < 6,
+        // parent body validated). Short-circuit in O(1) without calling `find_reorg_path`.
+        let tip_height = self.tip_entry.height;
+        if !parent.is_body_validated() {
+            return Err(ChainError::LowWorkSideBranch {
+                fork_depth: tip_height.saturating_sub(parent.height),
+            });
+        }
+        let min_fork_height = tip_height.saturating_sub(MAX_SHALLOW_SIDE_BRANCH_DEPTH);
+        if parent.height < min_fork_height {
+            return Err(ChainError::LowWorkSideBranch {
+                fork_depth: tip_height.saturating_sub(parent.height),
+            });
+        }
+
+        // Walk back at most `MAX_SHALLOW_SIDE_BRANCH_DEPTH` headers to locate the active ancestor.
+        let mut cursor = parent.clone();
+        let mut side_len: u64 = 0;
+        let fork_height = loop {
+            if self.store.get_active_hash_at(cursor.height)? == Some(cursor.hash) {
+                break cursor.height;
+            }
+            side_len += 1;
+            if side_len >= MAX_SHALLOW_SIDE_BRANCH_DEPTH || cursor.height == 0 {
+                return Err(ChainError::LowWorkSideBranch {
+                    fork_depth: tip_height.saturating_sub(cursor.height),
+                });
+            }
+            cursor = self
+                .store
+                .get_header_entry(&cursor.header.prev_hash)?
+                .ok_or(ChainError::UnknownParent)?;
+            if cursor.height < min_fork_height {
+                return Err(ChainError::LowWorkSideBranch {
+                    fork_depth: tip_height.saturating_sub(cursor.height),
+                });
+            }
+        };
+
+        let fork_depth = tip_height.saturating_sub(fork_height);
+        if fork_depth > 0 && fork_height + 1 < self.pruned_below_height {
+            return Err(ChainError::PrunedReorg {
+                fork_height,
+                pruned_below: self.pruned_below_height,
+            });
+        }
+
+        let fork_work = self
+            .store
+            .get_active_hash_at(fork_height)?
+            .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
+            .map(|e| e.cum_work)
+            .unwrap_or(U256::ZERO);
+        let cmp_height = height.min(tip_height);
+        let active_cmp_work = self
+            .store
+            .get_active_hash_at(cmp_height)?
+            .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
+            .map(|e| e.cum_work)
+            .unwrap_or(self.tip_entry.cum_work);
+        let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
+        let side_work_since_fork = cum_work.saturating_sub(fork_work);
+        let competitive_work =
+            side_work_since_fork.saturating_add(side_work_since_fork) >= active_work_since_fork;
+        if !competitive_work {
+            return Err(ChainError::LowWorkSideBranch { fork_depth });
+        }
+
+        Ok(())
+    }
+
+    /// Cheap, zero-RandomX preflight for `add_block` intended to run under a brief `ChainState`
+    /// lock so P2P can run RandomX PoW off-lock using `VerifiedPowCache`.
+    ///
+    /// Evaluates size bounds, invalidation flags, duplicate/parent checks, version/MTP/LWMA
+    /// checks, and the O(1)-bounded `LowWorkSideBranch` gate strictly BEFORE returning
+    /// `Some(PreparedHeader)`. Returns `Ok(None)` when the header is already stored.
+    pub fn prepare_block_pow(&self, block: &Block) -> Result<Option<PreparedHeader>, ChainError> {
+        let raw_bytes_len = block.to_bytes().len();
+        if raw_bytes_len > MAX_BLOCK_SIZE {
+            return Err(ChainError::BlockTooLarge(raw_bytes_len));
+        }
+        let hash = block.header.block_hash();
+
+        if self.invalid_headers.contains(&hash) {
+            return Err(ChainError::InvalidBlock(
+                "block was previously marked invalid".into(),
+            ));
+        }
+        if self.invalid_headers.contains(&block.header.prev_hash) {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
+
+        let existing = self.store.get_header_entry(&hash)?;
+        if let Some(ref e) = existing {
+            if e.is_body_validated() || (e.has_body() && e.cum_work <= self.tip_entry.cum_work) {
+                return Err(ChainError::DuplicateBlock);
+            }
+        }
+
+        let parent = self
+            .store
+            .get_header_entry(&block.header.prev_hash)?
+            .ok_or(ChainError::UnknownParent)?;
+        if !parent.is_body_validated() && !parent.has_body() {
+            return Err(ChainError::UnknownParent);
+        }
+
+        if let Some(ref e) = existing {
+            if e.header != block.header {
+                return Err(ChainError::InvalidPow);
+            }
+            self.check_side_branch_pre_pow_gate(hash, &parent, e.height, e.cum_work)?;
+            if self.has_invalid_ancestor(block.header.prev_hash)? {
+                return Err(ChainError::InvalidBlock(
+                    "block builds on an invalidated ancestor".into(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let (height, cum_work, seed) =
+            self.validate_header_cheap_against_parent(&block.header, &parent)?;
+        self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
+        if self.has_invalid_ancestor(block.header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
+
+        Ok(Some(PreparedHeader {
+            entry: StoredHeaderEntry {
+                height,
+                hash,
+                cum_work,
+                header: block.header.clone(),
+                flags: 0,
+            },
+            seed,
+        }))
+    }
+
     /// Validate and insert a full block (handles tip extension, headers-first completion,
     /// side branches, and heaviest-chain reorgs via undo logs).
     /// Returns `(new_height, became_active_tip)`.
@@ -3459,6 +3763,17 @@ impl ChainState {
         &mut self,
         block: Block,
         pow: &mut RandomXEngine,
+    ) -> Result<(u64, bool), ChainError> {
+        self.add_block_with_verified_pow(block, None, Some(pow))
+    }
+
+    /// Validate and insert a full block, reusing an off-lock `(seed, block_hash)` RandomX PoW
+    /// pass when supplied so `ChainState` is never locked across RandomX hashing.
+    pub fn add_block_with_verified_pow(
+        &mut self,
+        block: Block,
+        verified_pow: Option<(Hash32, Hash32)>,
+        pow: Option<&mut RandomXEngine>,
     ) -> Result<(u64, bool), ChainError> {
         let raw_bytes = block.to_bytes();
         if raw_bytes.len() > MAX_BLOCK_SIZE {
@@ -3471,7 +3786,7 @@ impl ChainState {
                 "block was previously marked invalid".into(),
             ));
         }
-        if self.has_invalid_ancestor(block.header.prev_hash)? {
+        if self.invalid_headers.contains(&block.header.prev_hash) {
             return Err(ChainError::InvalidBlock(
                 "block builds on an invalidated ancestor".into(),
             ));
@@ -3493,15 +3808,35 @@ impl ChainState {
             return Err(ChainError::UnknownParent);
         }
 
-        let (height, cum_work) = if let Some(ref e) = existing {
+        // Evaluate cheap header checks AND the O(1)-bounded `LowWorkSideBranch` gate strictly
+        // BEFORE running full ancestor scans, RandomX PoW, Merkle root hashing, or `find_reorg_path`.
+        let (height, cum_work, pow_seed_to_verify) = if let Some(ref e) = existing {
             // Header was already validated via `add_header` (exact 85-byte header match).
             if e.header != block.header {
                 return Err(ChainError::InvalidPow);
             }
-            (e.height, e.cum_work)
+            (e.height, e.cum_work, None)
         } else {
-            self.validate_header_against_parent(&block.header, pow)?
+            let (h, cw, seed) =
+                self.validate_header_cheap_against_parent(&block.header, &parent)?;
+            (h, cw, Some(seed))
         };
+
+        self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
+        if self.has_invalid_ancestor(block.header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
+
+        if let Some(seed) = pow_seed_to_verify {
+            if verified_pow != Some((seed, hash)) {
+                let engine = pow.ok_or(ChainError::InvalidPow)?;
+                if !engine.verify_header(seed, &block.header)? {
+                    return Err(ChainError::InvalidPow);
+                }
+            }
+        }
 
         // Merkle root check first: if the transaction list does not commit to `header.merkle_root`,
         // reject WITHOUT marking the header invalid so a peer sending bogus transactions cannot
@@ -3579,8 +3914,8 @@ impl ChainState {
                 None
             }
         } else {
-            // Side branch or reorg: compute fork path using cheap header-only lookups first
-            // before touching UNDO_TABLE, UtxoOverlay, SQIsign replay, or BLOCKS_TABLE.
+            // Side branch or reorg (PoW + Merkle root ALREADY verified above): compute full reorg
+            // path ONCE.
             let (fork_height, rollback_hashes, side_hashes) = self.find_reorg_path(parent.hash)?;
 
             if !rollback_hashes.is_empty() && fork_height + 1 < self.pruned_below_height {
@@ -3606,35 +3941,6 @@ impl ChainState {
                 staged_only = true;
                 None
             } else {
-                if !became_tip {
-                    let fork_depth = rollback_hashes.len() as u64;
-                    let fork_work = self
-                        .store
-                        .get_active_hash_at(fork_height)?
-                        .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
-                        .map(|e| e.cum_work)
-                        .unwrap_or(U256::ZERO);
-                    let cmp_height = height.min(self.tip_entry.height);
-                    let active_cmp_work = self
-                        .store
-                        .get_active_hash_at(cmp_height)?
-                        .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
-                        .map(|e| e.cum_work)
-                        .unwrap_or(self.tip_entry.cum_work);
-                    let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
-                    let side_work_since_fork = cum_work.saturating_sub(fork_work);
-                    let competitive_work = side_work_since_fork
-                        .saturating_add(side_work_since_fork)
-                        >= active_work_since_fork;
-                    let in_shallow_window = fork_depth <= MAX_SHALLOW_SIDE_BRANCH_DEPTH
-                        && (side_hashes.len() as u64) < MAX_SHALLOW_SIDE_BRANCH_DEPTH
-                        && competitive_work
-                        && parent.is_body_validated();
-                    if !in_shallow_window {
-                        return Err(ChainError::LowWorkSideBranch { fork_depth });
-                    }
-                }
-
                 let mut overlay = UtxoOverlay::new(&self.store);
                 let mut txindex_removed: Vec<Hash32> = Vec::new();
                 let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
@@ -3797,6 +4103,10 @@ impl ChainState {
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
+            self.rejected_nonstandard_wtxids.clear();
+            self.rejected_nonstandard_wtxid_order.clear();
+            self.rejected_nonstandard_multisig_addrs.clear();
+            self.rejected_nonstandard_multisig_addr_order.clear();
             for txid in confirmed_txids {
                 if self.newly_confirmed_txids.len() >= MAX_CONFIRMED_TXIDS_QUEUE {
                     let drop_count = MAX_CONFIRMED_TXIDS_QUEUE / 2;

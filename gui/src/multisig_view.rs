@@ -21,17 +21,18 @@ use scruple::multisig_qr::{bip39_prefix_suggestions, is_valid_bip39_word, Cosign
 use scruple::params::{
     ADDR_VERSION_MULTISIG_SQISIGN_L1, MAX_MULTISIG_KEYS, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
-use scruple::wallet::{MultisigVault, VaultBackupConfig};
+use scruple::wallet::{
+    MultisigVault, VaultBackupConfig, HIGH_FEE_WARNING_GRAINS, HIGH_FEE_WARNING_PCT,
+};
 
 use crate::dialogs::{render_byoe_entropy_selector, render_mnemonic_two_columns};
 use crate::explorer;
 use crate::icons::Icon;
 use crate::multisig::{
-    self, build_local_key_share, build_spend_celebration, build_spend_celebration_for_hashes,
-    compute_vault_balances_multi, detect_partial_tx_broadcast, format_output_addr_bech32m,
-    spawn_vault_activity_scan, BackupMode, CosignerSlotKind, CreateBackupPhase, ExtraSlotKind,
-    ImportBackupMode, MultisigState, RecoveryMode, SpendBroadcastStatus, VaultBalanceSummary,
-    VaultPreset, VaultSyncKey, WizardStep,
+    self, build_local_key_share, build_spend_celebration_for_hashes, compute_vault_balances_multi,
+    detect_partial_tx_broadcast, format_output_addr_bech32m, spawn_vault_activity_scan, BackupMode,
+    CosignerSlotKind, CreateBackupPhase, ExtraSlotKind, ImportBackupMode, MultisigState,
+    RecoveryMode, SpendBroadcastStatus, VaultBalanceSummary, VaultPreset, VaultSyncKey, WizardStep,
 };
 use crate::pairing::DEFAULT_LAN_PAIR_PORT;
 use crate::snapshot::{ChainTxHistoryRow, HistoryKind, UiSnapshot};
@@ -3218,28 +3219,33 @@ impl ScrupleApp {
                             .map(|(_, _, _, pk)| pk.trim().to_ascii_lowercase())
                             .collect();
 
-                        // Identify vault descriptor hashes from spent inputs AND match against any
-                        // saved vault's full rotating address pool (not just index-0 `v.id`) so
-                        // rotated change outputs, cosigner labels, and local sign status stay
-                        // accurate even when spending from index `#k > 0`.
-                        let desc_hashes: Vec<Hash32> = self
+                        // Identify spent multisig input hashes and match against locally saved
+                        // vaults' rotating address pools. NEVER seed `vault_all_hashes` from
+                        // untrusted `ptx.multisig_descriptors`: a compromised proposing cosigner
+                        // could otherwise attach an attacker-controlled `xsl2:` descriptor (or
+                        // dust input) to spoof `"returns to vault"` and conceal vault theft.
+                        let spent_ms_hashes: Vec<Hash32> = self
                             .multisig
                             .partial_tx
                             .as_ref()
                             .map(|ptx| {
-                                ptx.multisig_descriptors
+                                ptx.spent_inputs
                                     .iter()
-                                    .filter_map(|d| d.addr_hash().ok())
+                                    .filter(|inp| {
+                                        inp.utxo.output.addr_version
+                                            == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                                    })
+                                    .map(|inp| inp.utxo.output.addr_hash)
                                     .collect()
                             })
                             .unwrap_or_default();
 
                         let mut matched_vault: Option<&MultisigVault> = None;
                         let mut vault_all_hashes: std::collections::HashSet<Hash32> =
-                            desc_hashes.iter().copied().collect();
+                            std::collections::HashSet::new();
                         for v in saved_vaults {
                             if let Ok(descs) = v.all_descriptors_up_to(v.pool_size()) {
-                                let hits = desc_hashes
+                                let hits = spent_ms_hashes
                                     .iter()
                                     .any(|dh| descs.iter().any(|(_, h, _)| h == dh));
                                 if hits {
@@ -3249,9 +3255,14 @@ impl ScrupleApp {
                                     }
                                     break;
                                 }
-                            } else if desc_hashes.iter().any(|dh| hex::encode(dh) == v.id) {
-                                matched_vault = Some(v);
-                                break;
+                            } else if let Ok(id_bytes) = hex::decode(&v.id) {
+                                if let Ok(id_hash) = Hash32::try_from(id_bytes.as_slice()) {
+                                    if spent_ms_hashes.contains(&id_hash) {
+                                        matched_vault = Some(v);
+                                        vault_all_hashes.insert(id_hash);
+                                        break;
+                                    }
+                                }
                             }
                         }
 
@@ -3288,10 +3299,24 @@ impl ScrupleApp {
                             .map(|(_, valid, needed)| needed.saturating_sub(*valid))
                             .sum();
 
-                        // Clean spend summary (no pill clutter!)
+                        // Clean spend summary (no pill clutter!), showing every non-vault output
+                        // explicitly with its full Bech32m address so nothing can be concealed.
                         if let Some(ptx) = self.multisig.partial_tx.as_ref() {
+                            if matched_vault.is_none() {
+                                ui.label(
+                                    RichText::new(
+                                        "⚠ No locally saved vault matched — all outputs are shown explicitly.",
+                                    )
+                                    .font(FontId::new(12.0, font_semibold()))
+                                    .color(p.warning),
+                                );
+                                ui.add_space(4.0);
+                            }
                             let mut change_sum = 0u64;
+                            let mut external_sum = 0u64;
+                            let mut total_out = 0u64;
                             for o in &ptx.outputs {
+                                total_out = total_out.saturating_add(o.amount);
                                 let is_vault_change = o.addr_version
                                     == ADDR_VERSION_MULTISIG_SQISIGN_L1
                                     && vault_all_hashes.contains(&o.addr_hash);
@@ -3299,6 +3324,7 @@ impl ScrupleApp {
                                     change_sum = change_sum.saturating_add(o.amount);
                                     continue;
                                 }
+                                external_sum = external_sum.saturating_add(o.amount);
                                 let a = format_output_addr_bech32m(
                                     self.network,
                                     o.addr_version,
@@ -3325,11 +3351,11 @@ impl ScrupleApp {
                                         p.text_primary,
                                     );
                                     ui.label(RichText::new("to").color(p.text_muted));
-                                    if explorer_link(
+                                    if explorer_link_wrap(
                                         ui,
                                         p,
-                                        &short(&a, 14),
-                                        FontId::new(12.5, FontFamily::Monospace),
+                                        &a,
+                                        FontId::new(11.5, FontFamily::Monospace),
                                         p.text_primary,
                                         &out_tip,
                                     )
@@ -3354,6 +3380,28 @@ impl ScrupleApp {
                                     .font(FontId::new(12.0, FontFamily::Monospace))
                                     .color(p.text_muted),
                             );
+
+                            let spend_base = if external_sum > 0 {
+                                external_sum
+                            } else {
+                                total_out
+                            };
+                            let over_abs = sum.fee > HIGH_FEE_WARNING_GRAINS;
+                            let over_pct = spend_base > 0
+                                && u128::from(sum.fee) * 100
+                                    > u128::from(spend_base) * u128::from(HIGH_FEE_WARNING_PCT);
+                            if over_abs || over_pct {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ HIGH FEE: {} ({} grains) — verify all outputs before signing!",
+                                        fmt_xsl_sym(sum.fee),
+                                        fmt_grains(sum.fee)
+                                    ))
+                                    .font(FontId::new(12.5, font_semibold()))
+                                    .color(p.danger),
+                                );
+                            }
                         }
 
                         // Clean approval progress line + single thin bar
@@ -3735,8 +3783,20 @@ impl ScrupleApp {
                                 drop(c);
                                 match res {
                                     Ok(_) => {
-                                        let celebration =
-                                            build_spend_celebration(ptx, self.network, None, false);
+                                        let own_hashes: HashSet<Hash32> = {
+                                            let guard = self.active_wallet.lock().unwrap();
+                                            guard
+                                                .as_ref()
+                                                .map(|aw| aw.wallet.all_saved_vault_addr_hashes())
+                                                .unwrap_or_default()
+                                        };
+                                        let celebration = build_spend_celebration_for_hashes(
+                                            ptx,
+                                            self.network,
+                                            &own_hashes,
+                                            None,
+                                            false,
+                                        );
                                         self.ctx.relay_tx(&tx, true);
                                         self.mark_wallet_dirty();
                                         self.multisig.clear_partial_tx();

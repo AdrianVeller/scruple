@@ -2548,25 +2548,11 @@ pub fn detect_partial_tx_broadcast(
     None
 }
 
-/// Build a `SpendBroadcastCelebration` summarizing the sent amount & recipient before clearing
-/// the completed `PartialTx`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn build_spend_celebration(
-    partial: &PartialTx,
-    network: Network,
-    confirmed_height: Option<u64>,
-    via_phone: bool,
-) -> SpendBroadcastCelebration {
-    let desc_hashes: HashSet<Hash32> = partial
-        .multisig_descriptors
-        .iter()
-        .filter_map(|d| d.addr_hash().ok())
-        .collect();
-    build_spend_celebration_for_hashes(partial, network, &desc_hashes, confirmed_height, via_phone)
-}
-
 /// Build a `SpendBroadcastCelebration`, treating any output to `vault_own_hashes` (including a
 /// fresh rotating odd change address!) as internal vault change rather than an external recipient.
+///
+/// Classifies vault change strictly from caller-supplied trusted `vault_own_hashes` and NEVER
+/// trusts `partial.multisig_descriptors`.
 pub fn build_spend_celebration_for_hashes(
     partial: &PartialTx,
     network: Network,
@@ -2574,17 +2560,12 @@ pub fn build_spend_celebration_for_hashes(
     confirmed_height: Option<u64>,
     via_phone: bool,
 ) -> SpendBroadcastCelebration {
-    let mut own: HashSet<Hash32> = vault_own_hashes.clone();
-    for d in &partial.multisig_descriptors {
-        if let Ok(h) = d.addr_hash() {
-            own.insert(h);
-        }
-    }
     let non_change: Vec<_> = partial
         .outputs
         .iter()
         .filter(|o| {
-            !(o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 && own.contains(&o.addr_hash))
+            !(o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && vault_own_hashes.contains(&o.addr_hash))
         })
         .collect();
     let (amount_grains, recipient_display) = if !non_change.is_empty() {
@@ -4034,7 +4015,14 @@ mod tests {
             Some(SpendBroadcastStatus::InMempool)
         );
 
-        let cel = build_spend_celebration(&desktop_ptx, Network::Devnet, None, true);
+        let own_hashes: HashSet<Hash32> = [vault_hash].into_iter().collect();
+        let cel = build_spend_celebration_for_hashes(
+            &desktop_ptx,
+            Network::Devnet,
+            &own_hashes,
+            None,
+            true,
+        );
         assert_eq!(cel.amount_grains, 750_000);
         assert!(cel.via_phone);
         assert!(cel
@@ -4159,5 +4147,78 @@ mod tests {
         ms.clear_partial_tx();
         assert!(ms.summary().is_none());
         assert_eq!(ms.summary_compute_count, 4);
+    }
+
+    #[test]
+    fn build_spend_celebration_for_hashes_ignores_untrusted_partial_descriptors() {
+        use scruple::params::DUST_FLOOR;
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (attacker, _) = Wallet::create_new();
+        let vault_desc = MultisigDescriptor::new(
+            2,
+            vec![
+                w1.keys[0].pubkey_bytes().unwrap(),
+                w2.keys[0].pubkey_bytes().unwrap(),
+            ],
+        )
+        .unwrap();
+        let vault_hash = vault_desc.addr_hash().unwrap();
+        let attacker_desc =
+            MultisigDescriptor::new(1, vec![attacker.keys[0].pubkey_bytes().unwrap()]).unwrap();
+        let attacker_hash = attacker_desc.addr_hash().unwrap();
+
+        let ptx = PartialTx {
+            spent_inputs: vec![
+                scruple::wallet::PartialInput {
+                    outpoint: OutPoint {
+                        height: 5,
+                        tx_index: 0,
+                        out_index: 0,
+                    },
+                    utxo: Utxo {
+                        txid: [0x11u8; 32],
+                        output: Output::new_v2(vault_hash, 100_000_000),
+                        is_coinbase: false,
+                    },
+                },
+                scruple::wallet::PartialInput {
+                    outpoint: OutPoint {
+                        height: 6,
+                        tx_index: 0,
+                        out_index: 0,
+                    },
+                    utxo: Utxo {
+                        txid: [0x22u8; 32],
+                        output: Output::new_v2(attacker_hash, DUST_FLOOR),
+                        is_coinbase: false,
+                    },
+                },
+            ],
+            outputs: vec![
+                Output::new_v2(attacker_hash, 99_990_000),
+                Output::new_v1(w1.keys[0].addr_hash().unwrap(), DUST_FLOOR),
+            ],
+            multisig_descriptors: vec![vault_desc, attacker_desc],
+            signatures: Vec::new(),
+        };
+
+        let trusted_own: HashSet<Hash32> = [vault_hash].into_iter().collect();
+        let cel =
+            build_spend_celebration_for_hashes(&ptx, Network::Mainnet, &trusted_own, None, false);
+        assert_eq!(
+            cel.amount_grains,
+            99_990_000 + DUST_FLOOR,
+            "attacker xsl2 output must be counted as external spend, not hidden as vault change"
+        );
+        let expected_attacker = format_output_addr_bech32m(
+            Network::Mainnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &attacker_hash,
+        );
+        assert_eq!(
+            cel.recipient_display.as_deref(),
+            Some(expected_attacker.as_str())
+        );
     }
 }

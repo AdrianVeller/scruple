@@ -87,9 +87,6 @@ pub const MAINNET_DNS_SEEDS: &[&str] = &[
     "seed1.scruple.money:18333",
     "seed2.scruple.money:18333",
     "seed3.scruple.money:18333",
-    // TODO(SEC-21): migrate this VPS provider hostname to a project-controlled
-    // `seed4.scruple.money:18333` DNS record once provisioned.
-    "vm-2294.lnvps.cloud:18333",
 ];
 
 /// Default DNS seed host:port entries for Testnet.
@@ -287,7 +284,6 @@ mod tests {
                 "seed1.scruple.money:18333",
                 "seed2.scruple.money:18333",
                 "seed3.scruple.money:18333",
-                "vm-2294.lnvps.cloud:18333",
             ]
         );
         assert_eq!(
@@ -355,5 +351,15 @@ mod tests {
         );
         assert_eq!(Network::Devnet.default_mint_url(), None);
         assert_eq!(Network::Devnet.default_mint_name(), None);
+
+        // Mainnet DNS seeds must use project-owned `scruple.money` hostnames only.
+        assert!(!MAINNET_DNS_SEEDS.is_empty());
+        for seed in MAINNET_DNS_SEEDS {
+            let host = seed.split(':').next().unwrap_or("");
+            assert!(
+                host.ends_with(".scruple.money"),
+                "unexpected third-party mainnet DNS seed: {seed}"
+            );
+        }
     }
 }

@@ -5582,6 +5582,12 @@ impl PartialTx {
         for desc in &self.multisig_descriptors {
             desc.validate()?;
             let h = desc.addr_hash()?;
+            if !required_addrs.contains(&(ADDR_VERSION_MULTISIG_SQISIGN_L1, h)) {
+                return Err(WalletError::Msg(format!(
+                    "unreferenced multisig descriptor for {}",
+                    format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &h)
+                )));
+            }
             if let Some(prev) = desc_map.get(&h) {
                 if *prev != desc {
                     return Err(WalletError::Msg(
@@ -6853,15 +6859,10 @@ impl PartialTx {
         let exact_bytes = self.estimated_final_tx_bytes()?;
         let (progress, _) = self.signature_progress_detailed()?;
 
-        let mut vault_hashes: HashSet<Hash32> = HashSet::new();
-        for desc in &self.multisig_descriptors {
-            if let Ok(h) = desc.addr_hash() {
-                vault_hashes.insert(h);
-            }
-        }
-        if let Some(extra) = extra_vault_hashes {
-            vault_hashes.extend(extra.iter().copied());
-        }
+        // Classify vault change strictly from caller-provided trusted local vault hashes
+        // (never from untrusted `self.multisig_descriptors`, which a malicious proposing cosigner
+        // could populate via a dust input from their sole-custody `xsl2:` address).
+        let vault_hashes: HashSet<Hash32> = extra_vault_hashes.cloned().unwrap_or_default();
 
         let fmt_xsl = |grains: u64| -> String {
             format!(
@@ -8801,8 +8802,9 @@ mod tests {
         )
         .unwrap();
         normal.sign_with_wallet(&w1).unwrap();
+        let trusted_vaults: HashSet<Hash32> = [ms_hash].into_iter().collect();
         let summary = normal
-            .format_inspection_summary(Network::Testnet, None)
+            .format_inspection_summary(Network::Testnet, Some(&trusted_vaults))
             .unwrap();
         let expected_recip =
             format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &recip_hash);
@@ -8824,6 +8826,15 @@ mod tests {
         assert!(summary.contains("1/2 signatures"), "{summary}");
         assert!(!summary.contains("HIGH FEE"), "{summary}");
 
+        // Without trusted local vault hashes, no output is blindly tagged `[vault change]`.
+        let untrusted_summary = normal
+            .format_inspection_summary(Network::Testnet, None)
+            .unwrap();
+        assert!(
+            !untrusted_summary.contains("[vault change]"),
+            "must not classify untrusted descriptors as [vault change]: {untrusted_summary}"
+        );
+
         // High fee > 0.01 XSL (2,000,000 grains on 40,000,000 spend = 5%, > 0.01 XSL) triggers warning.
         let high_abs = PartialTx::propose(
             desc.clone(),
@@ -8835,7 +8846,7 @@ mod tests {
         )
         .unwrap();
         let abs_summary = high_abs
-            .format_inspection_summary(Network::Mainnet, None)
+            .format_inspection_summary(Network::Mainnet, Some(&trusted_vaults))
             .unwrap();
         assert!(abs_summary.contains("HIGH FEE"), "{abs_summary}");
 
@@ -8850,7 +8861,7 @@ mod tests {
         )
         .unwrap();
         let pct_summary = high_pct
-            .format_inspection_summary(Network::Mainnet, None)
+            .format_inspection_summary(Network::Mainnet, Some(&trusted_vaults))
             .unwrap();
         assert!(pct_summary.contains("HIGH FEE"), "{pct_summary}");
         assert!(pct_summary.contains("10.00%"), "{pct_summary}");
@@ -9221,5 +9232,112 @@ mod tests {
             "abandoned tx3 confirmed by owned-outpoints probe must be promoted to confirmed"
         );
         assert!(!wallet.tx_statuses.contains_key(&tx3_id));
+    }
+
+    #[test]
+    fn partial_tx_rejects_unreferenced_descriptors_and_never_spoofs_vault_change() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (attacker, _) = Wallet::create_new();
+
+        let vault_desc = MultisigDescriptor::new(
+            2,
+            vec![
+                w1.keys[0].pubkey_bytes().unwrap(),
+                w2.keys[0].pubkey_bytes().unwrap(),
+            ],
+        )
+        .unwrap();
+        let vault_hash = vault_desc.addr_hash().unwrap();
+
+        let attacker_desc =
+            MultisigDescriptor::new(1, vec![attacker.keys[0].pubkey_bytes().unwrap()]).unwrap();
+        let attacker_hash = attacker_desc.addr_hash().unwrap();
+
+        let vault_op = OutPoint {
+            height: 10,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let vault_utxo = Utxo {
+            txid: [0x11u8; 32],
+            output: Output::new_v2(vault_hash, 100_000_000),
+            is_coinbase: false,
+        };
+
+        // 1. Extra unreferenced multisig descriptor MUST be rejected by `validate_and_measure`.
+        let mut unref_ptx = PartialTx::propose(
+            vault_desc.clone(),
+            &[(vault_op, vault_utxo.clone())],
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            attacker_hash,
+            90_000_000,
+            10_000,
+        )
+        .unwrap();
+        unref_ptx.multisig_descriptors.push(attacker_desc.clone());
+        let err = unref_ptx
+            .validate_and_measure()
+            .expect_err("unreferenced multisig descriptor must be rejected");
+        assert!(
+            err.to_string().contains("unreferenced multisig descriptor"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Even if an attacker attaches a referenced dust input from their 1-of-1 `xsl2:`
+        //    address, `format_inspection_summary` MUST classify vault change strictly from
+        //    caller-supplied trusted local vault hashes (never tagging attacker's output as
+        //    `[vault change]`).
+        let dust_op = OutPoint {
+            height: 11,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let dust_utxo = Utxo {
+            txid: [0x22u8; 32],
+            output: Output::new_v2(attacker_hash, DUST_FLOOR),
+            is_coinbase: false,
+        };
+        let mut attack_outputs = vec![
+            Output::new_v2(attacker_hash, 99_990_000),
+            Output::new_v1(w1.keys[0].addr_hash().unwrap(), DUST_FLOOR),
+        ];
+        attack_outputs.sort_by_key(|o| (o.addr_version, o.addr_hash, o.amount));
+        let dust_attack_ptx = PartialTx {
+            spent_inputs: vec![
+                PartialInput {
+                    outpoint: vault_op,
+                    utxo: vault_utxo,
+                },
+                PartialInput {
+                    outpoint: dust_op,
+                    utxo: dust_utxo,
+                },
+            ],
+            outputs: attack_outputs,
+            multisig_descriptors: vec![vault_desc, attacker_desc],
+            signatures: Vec::new(),
+        };
+        dust_attack_ptx.validate_and_measure().unwrap();
+
+        let trusted_local: HashSet<Hash32> = [vault_hash].into_iter().collect();
+        let summary = dust_attack_ptx
+            .format_inspection_summary(Network::Mainnet, Some(&trusted_local))
+            .unwrap();
+        let attacker_addr = format_address_bech32m(
+            Network::Mainnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &attacker_hash,
+        );
+        assert!(
+            summary.contains(&format!(
+                "{attacker_addr}  ℈0.99990000 XSL (99990000 grains)  [external]"
+            )),
+            "attacker output must be tagged [external], got:\n{summary}"
+        );
+        assert!(
+            !summary.contains("[vault change]"),
+            "attacker output must never be tagged [vault change], got:\n{summary}"
+        );
     }
 }

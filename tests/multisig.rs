@@ -1591,19 +1591,38 @@ fn sec05_cli_multisig_show_sign_and_finalize_confirmation_safety() {
     let data_dir = dir.join("node");
     fs::create_dir_all(&data_dir).unwrap();
 
-    let (w1, _) = Wallet::create_new();
+    let (mut w1, _) = Wallet::create_new();
     let (w2, _) = Wallet::create_new();
     let (recip, _) = Wallet::create_new();
     let w1_path = dir.join("w1.json");
     let w2_path = dir.join("w2.json");
-    w1.save(&w1_path).unwrap();
-    w2.save(&w2_path).unwrap();
 
     let desc = MultisigDescriptor::from_hex(
         2,
         &[w1.keys[0].pubkey_hex.clone(), w2.keys[0].pubkey_hex.clone()],
     )
     .unwrap();
+    let saved_vault = scruple::wallet::MultisigVault::new(
+        "Test Vault".into(),
+        2,
+        vec![
+            (
+                "W1".into(),
+                scruple::multisig_qr::CosignerRole::Desktop,
+                w1.keys[0].pubkey_bytes().unwrap(),
+            ),
+            (
+                "W2".into(),
+                scruple::multisig_qr::CosignerRole::Phone,
+                w2.keys[0].pubkey_bytes().unwrap(),
+            ),
+        ],
+        1_733_530_000,
+    )
+    .unwrap();
+    w1.upsert_multisig_vault(saved_vault).unwrap();
+    w1.save(&w1_path).unwrap();
+    w2.save(&w2_path).unwrap();
     let vault_hash = desc.addr_hash().unwrap();
     let recip_hash = recip.keys[0].addr_hash().unwrap();
     let recip_bech32m =
@@ -1661,12 +1680,45 @@ fn sec05_cli_multisig_show_sign_and_finalize_confirmation_safety() {
     let high_fee_path = dir.join("high_fee.partial.json");
     high_fee_partial.save(&high_fee_path).unwrap();
 
-    // 2. `scruple multisig show` prints Bech32m addresses, [external], [vault change], fee/rate, progress.
-    let show_out = Command::new(bin)
+    // 2a. `scruple multisig show` WITHOUT `--wallet` prints Bech32m addresses and MUST NOT
+    //     blindly tag untrusted descriptor outputs as `[vault change]`.
+    let show_no_wallet = Command::new(bin)
         .args(["multisig", "show", "--network", "devnet", "--in"])
         .arg(&partial_path)
         .output()
-        .expect("spawn multisig show");
+        .expect("spawn multisig show without wallet");
+    assert!(
+        show_no_wallet.status.success(),
+        "multisig show failed: {}",
+        String::from_utf8_lossy(&show_no_wallet.stderr)
+    );
+    let show_no_wallet_stdout = String::from_utf8_lossy(&show_no_wallet.stdout);
+    assert!(
+        show_no_wallet_stdout.contains(&recip_bech32m),
+        "{show_no_wallet_stdout}"
+    );
+    assert!(
+        show_no_wallet_stdout.contains(&vault_bech32m),
+        "{show_no_wallet_stdout}"
+    );
+    assert!(
+        show_no_wallet_stdout.contains("[external]"),
+        "{show_no_wallet_stdout}"
+    );
+    assert!(
+        !show_no_wallet_stdout.contains("[vault change]"),
+        "without --wallet, untrusted descriptors must not be labeled [vault change]: {show_no_wallet_stdout}"
+    );
+
+    // 2b. `scruple multisig show` WITH `--wallet` classifies the locally saved vault's change
+    //     as `[vault change]`, prints fee/rate, and shows signature progress.
+    let show_out = Command::new(bin)
+        .args(["multisig", "show", "--network", "devnet", "--in"])
+        .arg(&partial_path)
+        .arg("--wallet")
+        .arg(&w1_path)
+        .output()
+        .expect("spawn multisig show with wallet");
     assert!(
         show_out.status.success(),
         "multisig show failed: {}",

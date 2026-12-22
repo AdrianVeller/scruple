@@ -1412,6 +1412,44 @@ impl ScrupleApp {
             }
 
             Dialog::DeleteWallet { name, path } => {
+                let is_open = self
+                    .active_wallet
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|aw| aw.path == *path);
+                let ecash_dir = scruple::ecash::ecash_sidecar_dir(path);
+                let ecash_dir_exists = ecash_dir.exists();
+                let open_ecash_grains: u64 = if is_open {
+                    self.ecash
+                        .snapshot
+                        .as_ref()
+                        .map(|s| {
+                            s.total_available_grains
+                                .saturating_add(s.total_pending_change_grains)
+                                .saturating_add(s.total_pending_deposit_grains)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let open_unclaimed_outgoing: usize = if is_open {
+                    self.ecash
+                        .snapshot
+                        .as_ref()
+                        .map(|s| {
+                            s.outgoing_tokens
+                                .iter()
+                                .filter(|r| {
+                                    r.status == scruple::ecash::OutgoingTokenStatus::Unclaimed
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+
                 ui.label(
                     RichText::new(format!(
                         "Are you sure you want to permanently delete '{name}'?\n\
@@ -1419,6 +1457,41 @@ impl ScrupleApp {
                     ))
                     .color(p.text_primary),
                 );
+                if open_ecash_grains > 0 || open_unclaimed_outgoing > 0 {
+                    ui.add_space(8.0);
+                    let mut parts = Vec::new();
+                    if open_ecash_grains > 0 {
+                        parts.push(format!(
+                            "{} in Spending (eCash)",
+                            fmt_xsl_sym(open_ecash_grains)
+                        ));
+                    }
+                    if open_unclaimed_outgoing > 0 {
+                        parts.push(format!(
+                            "{open_unclaimed_outgoing} unclaimed outgoing eCash token(s)"
+                        ));
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ This wallet currently holds {}. Deleting it will also permanently \
+                             remove its local eCash sidecar directory (transaction history and \
+                             unclaimed token records).",
+                            parts.join(" and ")
+                        ))
+                        .font(FontId::new(12.5, font_semibold()))
+                        .color(p.danger),
+                    );
+                } else if ecash_dir_exists {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "This will also permanently delete the wallet's local eCash sidecar \
+                             directory (.ecash/) containing Spending history and metadata.",
+                        )
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(p.warning),
+                    );
+                }
                 ui.add_space(8.0);
                 inset_well(ui, p, |ui| {
                     ui.label(
@@ -1426,6 +1499,13 @@ impl ScrupleApp {
                             .font(FontId::new(11.5, FontFamily::Monospace))
                             .color(p.text_muted),
                     );
+                    if ecash_dir_exists {
+                        ui.label(
+                            RichText::new(ecash_dir.display().to_string())
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(p.text_muted),
+                        );
+                    }
                 });
 
                 ui.add_space(16.0);
@@ -1444,21 +1524,32 @@ impl ScrupleApp {
                     )
                     .clicked()
                     {
-                        let is_open = self
-                            .active_wallet
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|aw| aw.path == *path);
                         if is_open {
-                            self.close_active_wallet(false);
+                            if !self
+                                .ecash
+                                .stop_worker_for_rekey(std::time::Duration::from_secs(2))
+                            {
+                                self.set_err(
+                                    "Cannot delete wallet while an eCash background operation is still running; wait a moment and try again.",
+                                );
+                                close = true;
+                            } else {
+                                self.close_active_wallet(false);
+                                match wallet_store::delete_wallet_files(path) {
+                                    Ok(()) => self.set_ok(format!("Deleted wallet '{name}'.")),
+                                    Err(e) => self.set_err(format!("Delete failed: {e}")),
+                                }
+                                self.refresh_wallet_list();
+                                close = true;
+                            }
+                        } else {
+                            match wallet_store::delete_wallet_files(path) {
+                                Ok(()) => self.set_ok(format!("Deleted wallet '{name}'.")),
+                                Err(e) => self.set_err(format!("Delete failed: {e}")),
+                            }
+                            self.refresh_wallet_list();
+                            close = true;
                         }
-                        match wallet_store::delete_wallet_files(path) {
-                            Ok(()) => self.set_ok(format!("Deleted wallet '{name}'.")),
-                            Err(e) => self.set_err(format!("Delete failed: {e}")),
-                        }
-                        self.refresh_wallet_list();
-                        close = true;
                     }
                     if action_button(ui, p, "Cancel", None, ButtonTone::Secondary, true, false)
                         .clicked()

@@ -37,18 +37,22 @@ const NONCE_LEN: usize = 12;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Compute the deterministic per-wallet, per-seed eCash sidecar root directory:
-/// `<wallet_dir>/<wallet_file_name>.ecash/<seed_fp_12hex>/`.
-pub fn ecash_root_dir(wallet_path: &Path, seed_fp_12hex: &str) -> PathBuf {
+/// Compute the deterministic per-wallet eCash sidecar base directory:
+/// `<wallet_dir>/<wallet_file_name>.ecash/`.
+pub fn ecash_sidecar_dir(wallet_path: &Path) -> PathBuf {
     let parent = wallet_path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = wallet_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "wallet.json".to_string());
-    parent
-        .join(format!("{file_name}.ecash"))
-        .join(seed_fp_12hex)
+    parent.join(format!("{file_name}.ecash"))
+}
+
+/// Compute the deterministic per-wallet, per-seed eCash sidecar root directory:
+/// `<wallet_dir>/<wallet_file_name>.ecash/<seed_fp_12hex>/`.
+pub fn ecash_root_dir(wallet_path: &Path, seed_fp_12hex: &str) -> PathBuf {
+    ecash_sidecar_dir(wallet_path).join(seed_fp_12hex)
 }
 
 /// Compute the deterministic per-wallet, per-seed, per-network eCash directory:
