@@ -262,12 +262,13 @@ pub fn save_wallet(wallet: &Wallet, path: &Path, passphrase: Option<&str>) -> Re
         .map_err(|e| e.to_string())
 }
 
-/// Remove a wallet file, its sidecar `.lock` file, and its `.ecash/` sidecar directory
+/// Remove a wallet's `.ecash/` sidecar directory, wallet file, and sidecar `.lock` file
 /// (caller must drop `WalletFileLock` and any `EcashDirLock` first).
+///
+/// Removes `.ecash/` FIRST so if sidecar deletion fails (e.g. permissions or an open handle on
+/// Windows), the primary wallet file remains intact rather than reporting an error with the
+/// wallet already deleted and `.ecash/` orphaned.
 pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
-    fs::remove_file(path).map_err(|e| format!("{e}"))?;
-    let lock_path = WalletFileLock::lock_path_for(path);
-    let _ = fs::remove_file(lock_path);
     let ecash_dir = scruple::ecash::ecash_sidecar_dir(path);
     if ecash_dir.exists() {
         fs::remove_dir_all(&ecash_dir).map_err(|e| {
@@ -277,6 +278,9 @@ pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
             )
         })?;
     }
+    fs::remove_file(path).map_err(|e| format!("{e}"))?;
+    let lock_path = WalletFileLock::lock_path_for(path);
+    let _ = fs::remove_file(lock_path);
     Ok(())
 }
 

@@ -1,21 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::ServerName;
+use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    Hash32, MeltQuote, MeltSpeed, MeltState, MintQuote, MintQuoteState, NullifierState, TokenV1,
-    BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    FederationInfo, Hash32, MeltQuote, MeltSpeed, MeltState, MerkleRootResponse, MintQuote,
+    MintQuoteState, NullifierState, TokenV1, TreeState, BEARER_LOCK_HASH,
+    DEFAULT_RESTORE_GAP_LIMIT, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
 };
 use scruple_cash_wallet::{
-    FederationBalance, FederationClient, Wallet as CashWallet, WalletData, WalletNote,
-    WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
+    verify_federation_info, verify_merkle_root_response, FederationBalance, FederationRecord,
+    Wallet as CashWallet, WalletData, WalletNote, WalletNoteState, WalletStore,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
 };
 
 use crate::crypto::parse_address_for_network;
@@ -91,6 +97,7 @@ struct ParsedGatewayUrl {
     is_https: bool,
     host: String,
     port: u16,
+    base_path: String,
     is_ipv6_literal: bool,
 }
 
@@ -168,6 +175,9 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
         };
 
     let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let after_authority = &without_scheme[authority.len()..];
+    let raw_path = after_authority.split(['?', '#']).next().unwrap_or("");
+    let base_path = raw_path.trim_end_matches('/').to_string();
     if authority.is_empty() {
         return Err(EcashError::InvalidToken(format!(
             "token gateway_url '{trimmed}' is missing a host"
@@ -239,6 +249,7 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
         is_https,
         host,
         port,
+        base_path,
         is_ipv6_literal,
     })
 }
@@ -397,28 +408,294 @@ fn validate_resolved_gateway_ips(url: &str, ips: &[IpAddr]) -> Result<(), EcashE
     Ok(())
 }
 
+const AUTOJOIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTOJOIN_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_AUTOJOIN_HTTP_BYTES: usize = 2 * 1024 * 1024;
+
+static AUTOJOIN_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+fn autojoin_tls_client_config() -> Arc<ClientConfig> {
+    Arc::clone(AUTOJOIN_TLS_CONFIG.get_or_init(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = RootCertStore::empty();
+        let loaded = rustls_native_certs::load_native_certs();
+        for cert in loaded.certs {
+            let _ = roots.add(cert);
+        }
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }))
+}
+
+/// A gateway URL whose DNS resolution has already run and whose validated `SocketAddr`s are pinned
+/// directly into the TCP connection (eliminating DNS rebinding between validation and connect).
+#[derive(Debug, Clone)]
+struct PinnedGatewayEndpoint {
+    normalized_url: String,
+    is_https: bool,
+    host: String,
+    host_header: String,
+    base_path: String,
+    pinned_addrs: Vec<SocketAddr>,
+}
+
+fn resolve_pinned_gateway_endpoint(
+    raw: &str,
+    enforce_public: bool,
+) -> Result<PinnedGatewayEndpoint, EcashError> {
+    let normalized = if enforce_public {
+        validate_untrusted_token_gateway_url(raw)?
+    } else {
+        validate_single_gateway_url(raw)?
+    };
+    let parsed = parse_single_gateway_url(&normalized)?;
+    let host_no_dot = parsed.host.trim_end_matches('.');
+    let default_port = if parsed.is_https { 443 } else { 80 };
+    let host_header = if parsed.is_ipv6_literal {
+        if parsed.port == default_port {
+            format!("[{}]", parsed.host)
+        } else {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        }
+    } else if parsed.port == default_port {
+        host_no_dot.to_string()
+    } else {
+        format!("{host_no_dot}:{}", parsed.port)
+    };
+
+    let pinned_addrs: Vec<SocketAddr> = if parsed.is_ipv6_literal {
+        let v6: Ipv6Addr = parsed.host.parse().map_err(|_| {
+            EcashError::InvalidToken(format!(
+                "token auto-join gateway_url '{normalized}' has an invalid IPv6 host"
+            ))
+        })?;
+        vec![SocketAddr::new(IpAddr::V6(v6), parsed.port)]
+    } else if let Ok(v4) = host_no_dot.parse::<Ipv4Addr>() {
+        vec![SocketAddr::new(IpAddr::V4(v4), parsed.port)]
+    } else {
+        (host_no_dot, parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| {
+                EcashError::InvalidToken(format!(
+                    "token auto-join gateway_url '{normalized}' DNS resolution failed: {e}"
+                ))
+            })?
+            .collect()
+    };
+
+    if enforce_public {
+        let ips: Vec<IpAddr> = pinned_addrs.iter().map(|sa| sa.ip()).collect();
+        validate_resolved_gateway_ips(&normalized, &ips)?;
+    } else if pinned_addrs.is_empty() {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway_url '{normalized}' did not resolve to any IP address"
+        )));
+    }
+
+    Ok(PinnedGatewayEndpoint {
+        normalized_url: normalized,
+        is_https: parsed.is_https,
+        host: host_no_dot.to_string(),
+        host_header,
+        base_path: parsed.base_path,
+        pinned_addrs,
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, EcashError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(EcashError::InvalidToken(
+                "malformed chunked HTTP response from gateway".into(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|_| EcashError::InvalidToken("invalid chunked header UTF-8".into()))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| EcashError::InvalidToken("invalid chunked size hex".into()))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if pos.saturating_add(chunk_len + 2) > raw.len() {
+            return Err(EcashError::InvalidToken(
+                "truncated chunked HTTP response from gateway".into(),
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        if out.len() > MAX_AUTOJOIN_HTTP_BYTES {
+            return Err(EcashError::InvalidToken(
+                "gateway HTTP response exceeded size cap".into(),
+            ));
+        }
+        pos += chunk_len + 2;
+    }
+    Err(EcashError::InvalidToken(
+        "unterminated chunked HTTP response from gateway".into(),
+    ))
+}
+
+fn read_bounded_http_response<R: Read>(mut reader: R) -> Result<Vec<u8>, EcashError> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match reader.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_AUTOJOIN_HTTP_BYTES {
+                    return Err(EcashError::InvalidToken(
+                        "gateway HTTP response exceeded 2 MiB safety limit".into(),
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => break,
+            Err(e) => {
+                return Err(EcashError::InvalidToken(format!(
+                    "gateway HTTP read failed: {e}"
+                )))
+            }
+        }
+    }
+    Ok(buf)
+}
+
+/// Issue a single HTTP/1.1 `GET` directly against `ep.pinned_addrs` (zero second DNS lookup,
+/// zero redirect following, bounded response size).
+fn pinned_http_get_json<T: DeserializeOwned>(
+    ep: &PinnedGatewayEndpoint,
+    endpoint_path: &str,
+) -> Result<T, EcashError> {
+    let mut tcp = None;
+    let mut last_err = None;
+    for &addr in &ep.pinned_addrs {
+        match TcpStream::connect_timeout(&addr, AUTOJOIN_CONNECT_TIMEOUT) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = tcp.ok_or_else(|| {
+        EcashError::InvalidToken(format!(
+            "failed to connect to gateway '{}': {}",
+            ep.normalized_url,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no reachable address".into())
+        ))
+    })?;
+    let _ = stream.set_read_timeout(Some(AUTOJOIN_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(AUTOJOIN_IO_TIMEOUT));
+
+    let req_path = format!("{}{}", ep.base_path, endpoint_path);
+    let req = format!(
+        "GET {req_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: scruple-ecash\r\nConnection: close\r\n\r\n",
+        ep.host_header
+    );
+
+    let raw_resp = if ep.is_https {
+        let server_name = ServerName::try_from(ep.host.clone()).map_err(|_| {
+            EcashError::InvalidToken(format!(
+                "gateway '{}' has an invalid TLS server name",
+                ep.normalized_url
+            ))
+        })?;
+        let conn =
+            ClientConnection::new(autojoin_tls_client_config(), server_name).map_err(|e| {
+                EcashError::InvalidToken(format!(
+                    "TLS setup failed for gateway '{}': {e}",
+                    ep.normalized_url
+                ))
+            })?;
+        let mut tls = StreamOwned::new(conn, stream);
+        tls.write_all(req.as_bytes()).map_err(|e| {
+            EcashError::InvalidToken(format!(
+                "TLS write failed for gateway '{}': {e}",
+                ep.normalized_url
+            ))
+        })?;
+        let _ = tls.flush();
+        read_bounded_http_response(&mut tls)?
+    } else {
+        let mut plain = stream;
+        plain.write_all(req.as_bytes()).map_err(|e| {
+            EcashError::InvalidToken(format!(
+                "HTTP write failed for gateway '{}': {e}",
+                ep.normalized_url
+            ))
+        })?;
+        let _ = plain.flush();
+        read_bounded_http_response(&mut plain)?
+    };
+
+    let Some(hdr_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(EcashError::InvalidToken(format!(
+            "malformed HTTP response from gateway '{}'",
+            ep.normalized_url
+        )));
+    };
+    let hdr_str = std::str::from_utf8(&raw_resp[..hdr_end]).map_err(|_| {
+        EcashError::InvalidToken(format!(
+            "non-UTF-8 HTTP headers from gateway '{}'",
+            ep.normalized_url
+        ))
+    })?;
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            EcashError::InvalidToken(format!(
+                "invalid HTTP status line from gateway '{}'",
+                ep.normalized_url
+            ))
+        })?;
+    if status_code != 200 {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway '{}' returned HTTP {status_code} for {endpoint_path} (redirects and errors are rejected)",
+            ep.normalized_url
+        )));
+    }
+    let is_chunked = lines.any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &raw_resp[hdr_end + 4..];
+    let decoded_body;
+    let body = if is_chunked {
+        decoded_body = decode_chunked_body(raw_body)?;
+        decoded_body.as_slice()
+    } else {
+        raw_body
+    };
+    serde_json::from_slice::<T>(body).map_err(|e| {
+        EcashError::InvalidToken(format!(
+            "failed to decode JSON from gateway '{}' ({endpoint_path}): {e}",
+            ep.normalized_url
+        ))
+    })
+}
+
 /// Strictly validate an untrusted token-supplied `gateway_url` (or guardian URL) including live
 /// DNS resolution against private/loopback/link-local/ULA/CGNAT ranges so domains resolving to
 /// internal targets cannot bypass syntax-only SSRF checks.
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_untrusted_token_gateway_url_with_dns(raw: &str) -> Result<String, EcashError> {
-    let normalized = validate_untrusted_token_gateway_url(raw)?;
-    let parsed = parse_single_gateway_url(&normalized)?;
-    let host_no_dot = parsed.host.trim_end_matches('.');
-    // IP literals already passed `is_forbidden_public_ipv4`/`is_forbidden_public_ipv6` above.
-    if parsed.is_ipv6_literal || host_no_dot.parse::<Ipv4Addr>().is_ok() {
-        return Ok(normalized);
-    }
-    let resolved: Vec<IpAddr> = (host_no_dot, parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| {
-            EcashError::InvalidToken(format!(
-                "token auto-join gateway_url '{normalized}' DNS resolution failed: {e}"
-            ))
-        })?
-        .map(|sa| sa.ip())
-        .collect();
-    validate_resolved_gateway_ips(&normalized, &resolved)?;
-    Ok(normalized)
+    Ok(resolve_pinned_gateway_endpoint(raw, true)?.normalized_url)
 }
 
 fn url_matches_mint_host(mint_url: &str, urls: &[String]) -> bool {
@@ -1561,92 +1838,252 @@ impl EcashSession {
         expected_fed_hash: Hash32,
         enforce_public_guardian_urls: bool,
     ) -> Result<(), EcashError> {
-        let rt = runtime()?;
-        let probe_client = FederationClient::new(vec![gateway_url.to_string()])?;
-        let probed = rt.block_on(probe_client.info())?;
-        if probed.network != to_core_network(self.network) {
+        self.auto_join_token_gateway_inner(
+            gateway_url,
+            expected_fed_id,
+            expected_fed_hash,
+            enforce_public_guardian_urls,
+            enforce_public_guardian_urls,
+        )
+    }
+
+    /// Single-pass, pinned-IP federation auto-join:
+    /// - Resolves DNS ONCE per endpoint, validates every resolved IP against private/loopback/
+    ///   link-local/CGNAT/ULA ranges, and connects TCP/TLS directly to the pinned `SocketAddr`
+    ///   (eliminating DNS rebinding and HTTP redirects).
+    /// - Validates and pins ALL advertised guardian URLs from `/v1/info` BEFORE sending a single
+    ///   outbound request to any guardian (eliminating both `N > 1` pre-validation SSRF and
+    ///   probe-vs-join TOCTOU bait-and-switch).
+    fn auto_join_token_gateway_inner(
+        &mut self,
+        gateway_url: &str,
+        expected_fed_id: &str,
+        expected_fed_hash: Hash32,
+        enforce_public_bootstrap: bool,
+        enforce_public_guardian_urls: bool,
+    ) -> Result<(), EcashError> {
+        let bootstrap_ep = resolve_pinned_gateway_endpoint(gateway_url, enforce_public_bootstrap)?;
+        let mut info: FederationInfo = pinned_http_get_json(&bootstrap_ep, "/v1/info")?;
+        if info.network != to_core_network(self.network) {
             return Err(EcashError::InvalidArgument(format!(
                 "token mint network '{}' does not match active network '{}'",
-                probed.network,
+                info.network,
                 self.network.as_str()
             )));
         }
-        if probed.federation_id != expected_fed_hash {
+        if info.federation_id != expected_fed_hash {
             return Err(EcashError::InvalidToken(format!(
                 "gateway '{gateway_url}' returned federation_id {} which does not match token fed_id {expected_fed_id}",
-                hex::encode(probed.federation_id),
+                hex::encode(info.federation_id),
             )));
         }
-        if enforce_public_guardian_urls {
-            for guardian in &probed.custody.guardians {
-                if !guardian.url.trim().is_empty() {
-                    validate_untrusted_token_gateway_url_with_dns(&guardian.url)?;
-                }
+        verify_federation_info(&info)?;
+
+        // Validate and resolve ALL advertised guardian URLs BEFORE making any guardian request!
+        let max_guardians = info.custody.guardians_total as usize;
+        let mut advertised_eps: Vec<PinnedGatewayEndpoint> = Vec::new();
+        let mut advertised_seen = BTreeSet::new();
+        for guardian in &info.custody.guardians {
+            let trimmed = guardian.url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ep = resolve_pinned_gateway_endpoint(trimmed, enforce_public_guardian_urls)?;
+            if advertised_seen.insert(ep.normalized_url.clone()) {
+                advertised_eps.push(ep);
             }
         }
 
-        // Guard against TOCTOU bait-and-switch between probe and join: snapshot state before
-        // joining and roll back if the joined federation does not match the token's fed_id,
-        // network, or (when enforcing public URLs) strict public-HTTPS + DNS guardian URL safety.
-        let wallet_backup = self.wallet.data().clone();
-        let meta_backup = self.meta.clone();
-        let gateway_owned = gateway_url.to_string();
-        let joined = match self.join_federation(std::slice::from_ref(&gateway_owned), None, false) {
-            Ok(j) => j,
-            Err(e) => {
-                let rollback_errs = self.rollback_wallet_and_meta(wallet_backup, meta_backup);
-                if rollback_errs.is_empty() {
-                    return Err(e);
+        let guardian_endpoints: Vec<PinnedGatewayEndpoint> = if max_guardians == 1 {
+            if enforce_public_guardian_urls {
+                // Re-verify the retained bootstrap endpoint also satisfies public guardian policy.
+                let _ = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+            }
+            vec![bootstrap_ep]
+        } else if advertised_eps.len() == max_guardians && max_guardians > 1 {
+            advertised_eps
+        } else {
+            let mut combined: Vec<PinnedGatewayEndpoint> = Vec::new();
+            let mut seen = BTreeSet::new();
+            if enforce_public_guardian_urls {
+                let _ = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+            }
+            seen.insert(bootstrap_ep.normalized_url.clone());
+            combined.push(bootstrap_ep);
+            for ep in advertised_eps {
+                if seen.insert(ep.normalized_url.clone()) {
+                    combined.push(ep);
                 }
-                return Err(EcashError::Storage(format!(
-                    "{e} (additionally, rollback failed: {})",
-                    rollback_errs.join("; ")
+            }
+            if combined.len() > max_guardians && max_guardians > 0 {
+                return Err(EcashError::InvalidToken(format!(
+                    "resolved {} distinct guardian URLs > guardians_total {max_guardians}",
+                    combined.len()
                 )));
             }
+            combined
         };
-        let mut toctou_err: Option<String> = None;
-        if joined.federation.federation_id != expected_fed_id
-            || joined.federation.network != self.network.as_str()
-        {
-            toctou_err = Some(format!(
-                "gateway '{gateway_url}' switched federation on join (expected {expected_fed_id} on {}, got {} on {})",
-                self.network.as_str(),
-                joined.federation.federation_id,
-                joined.federation.network
-            ));
-        } else if enforce_public_guardian_urls {
-            if joined.federation.guardian_urls.is_empty() {
-                toctou_err = Some(format!(
-                    "gateway '{gateway_url}' returned no guardian URLs on join"
-                ));
-            } else {
-                for url in &joined.federation.guardian_urls {
-                    if let Err(err) = validate_untrusted_token_gateway_url_with_dns(url) {
-                        toctou_err = Some(format!(
-                            "gateway '{gateway_url}' returned unsafe guardian URL on join: {err}"
-                        ));
-                        break;
+
+        // In federated mode (N > 1), verify quorum agreement on `/v1/info` strictly over pinned IPs.
+        let threshold = (info.custody.threshold as usize).max(1);
+        if guardian_endpoints.len() > 1 {
+            let mut agreeing = 0usize;
+            let mut best_info: Option<FederationInfo> = None;
+            let mut last_err: Option<EcashError> = None;
+            for ep in &guardian_endpoints {
+                match pinned_http_get_json::<FederationInfo>(ep, "/v1/info") {
+                    Ok(cand) => {
+                        if cand.federation_id != expected_fed_hash
+                            || cand.network != to_core_network(self.network)
+                            || verify_federation_info(&cand).is_err()
+                        {
+                            continue;
+                        }
+                        agreeing += 1;
+                        if best_info
+                            .as_ref()
+                            .is_none_or(|cur| cand.epoch_id > cur.epoch_id)
+                        {
+                            best_info = Some(cand);
+                        }
                     }
+                    Err(e) => last_err = Some(e),
                 }
             }
-        }
-        if let Some(mut msg) = toctou_err {
-            let rollback_errs = self.rollback_wallet_and_meta(wallet_backup, meta_backup);
-            if !rollback_errs.is_empty() {
-                msg.push_str(&format!(
-                    " (additionally, rollback failed: {})",
-                    rollback_errs.join("; ")
-                ));
+            if agreeing < threshold {
+                return Err(last_err.unwrap_or_else(|| {
+                    EcashError::InvalidToken(format!(
+                        "quorum /v1/info verification failed ({agreeing}/{threshold} guardians agreed)"
+                    ))
+                }));
             }
-            return Err(EcashError::InvalidToken(msg));
+            if let Some(best) = best_info {
+                info = best;
+            }
+        }
+
+        // Fetch and verify ML-DSA-65 attested Merkle root strictly over pinned IPs.
+        let tree_id = info.trees.active_tree_id;
+        let root_path = format!("/v1/merkle/root/{tree_id}");
+        let min_honest = if guardian_endpoints.len() == 1 {
+            1
+        } else {
+            (info.custody.guardians_total as usize)
+                .saturating_sub(threshold)
+                .saturating_add(1)
+                .max(1)
+        };
+        let mut valid_roots: Vec<MerkleRootResponse> = Vec::new();
+        let mut last_root_err: Option<EcashError> = None;
+        for ep in &guardian_endpoints {
+            match pinned_http_get_json::<MerkleRootResponse>(ep, &root_path) {
+                Ok(resp) => {
+                    if resp.tree_id != tree_id || resp.state != TreeState::Active {
+                        last_root_err = Some(EcashError::InvalidToken(format!(
+                            "guardian '{}' returned invalid tree/state for active tree {tree_id}",
+                            ep.normalized_url
+                        )));
+                        continue;
+                    }
+                    match verify_merkle_root_response(&info, &resp) {
+                        Ok(()) => {
+                            valid_roots.push(resp);
+                            if valid_roots.len() >= threshold {
+                                break;
+                            }
+                        }
+                        Err(e) => last_root_err = Some(EcashError::from(e)),
+                    }
+                }
+                Err(e) => last_root_err = Some(e),
+            }
+        }
+        if valid_roots.len() < min_honest {
+            return Err(last_root_err.unwrap_or_else(|| {
+                EcashError::InvalidToken(format!(
+                    "failed to obtain attested Merkle root from >= {min_honest} guardian(s)"
+                ))
+            }));
+        }
+        let best_root = valid_roots
+            .into_iter()
+            .max_by_key(|r| (r.epoch_id, r.epoch_timestamp))
+            .unwrap();
+        info.epoch_id = best_root.epoch_id;
+        info.epoch_timestamp = best_root.epoch_timestamp;
+
+        // Commit verified federation record atomically with rollback on save error.
+        let wallet_backup = self.wallet.data().clone();
+        let meta_backup = self.meta.clone();
+
+        let fed_key = hex::encode(info.federation_id);
+        let (existing_cap, existing_subtrees, prev_epoch_id, prev_epoch_ts) = self
+            .wallet
+            .data()
+            .federations
+            .get(&fed_key)
+            .map(|r| {
+                (
+                    Some(r.soft_balance_cap_grains),
+                    r.cached_subtrees.clone(),
+                    r.last_attested_epoch_id,
+                    r.last_attested_epoch_timestamp,
+                )
+            })
+            .unwrap_or((None, BTreeMap::new(), 0, 0));
+
+        if best_root.epoch_id < prev_epoch_id || best_root.epoch_timestamp < prev_epoch_ts {
+            return Err(EcashError::InvalidToken(format!(
+                "attested root regression on auto-join: got (epoch_id={}, ts={}) < persisted (epoch_id={}, ts={})",
+                best_root.epoch_id, best_root.epoch_timestamp, prev_epoch_id, prev_epoch_ts
+            )));
+        }
+
+        let guardian_urls: Vec<String> = guardian_endpoints
+            .into_iter()
+            .map(|e| e.normalized_url)
+            .collect();
+        let cap = existing_cap.unwrap_or(self.wallet.data().default_soft_balance_cap_grains);
+        let is_default = is_default_mint_urls(self.network, &guardian_urls);
+
+        self.wallet.data_mut().federations.insert(
+            fed_key.clone(),
+            FederationRecord {
+                info,
+                guardian_urls,
+                soft_balance_cap_grains: cap,
+                cached_subtrees: existing_subtrees,
+                last_attested_epoch_id: best_root.epoch_id,
+                last_attested_epoch_timestamp: best_root.epoch_timestamp,
+            },
+        );
+        if is_default {
+            self.meta.default_mint_dismissed = false;
+        }
+        self.meta.selected_fed_id = Some(fed_key);
+
+        if let Err(err) = self
+            .wallet
+            .save()
+            .map_err(EcashError::from)
+            .and_then(|()| save_meta(&self.dir, &self.meta))
+        {
+            let rollback_errs = self.rollback_wallet_and_meta(wallet_backup, meta_backup);
+            if rollback_errs.is_empty() {
+                return Err(err);
+            }
+            return Err(EcashError::Storage(format!(
+                "{err} (additionally, rollback failed: {})",
+                rollback_errs.join("; ")
+            )));
         }
         Ok(())
     }
 
     /// Claim an incoming `scashA...` bearer token (or URI-prefixed variant) via mandatory
     /// swap-on-receipt, optionally auto-joining its advertised `gateway_url` after verifying
-    /// strict public-HTTPS safety, `federation_id`, and `network` match. Records a `Received`
-    /// entry in `activity.json`.
+    /// strict public-HTTPS safety, pinned-IP DNS checks, `federation_id`, and `network` match.
+    /// Records a `Received` entry in `activity.json`.
     pub fn receive(
         &mut self,
         raw_input: &str,
@@ -1660,7 +2097,7 @@ impl EcashSession {
             if !auto_join {
                 return Err(EcashError::FederationNotFound(preview.fed_id.clone()));
             }
-            let gateway_url = validate_untrusted_token_gateway_url_with_dns(&preview.gateway_url)?;
+            let gateway_url = validate_untrusted_token_gateway_url(&preview.gateway_url)?;
             self.auto_join_token_gateway(&gateway_url, &preview.fed_id, expected_fed_hash, true)?;
             auto_joined = true;
         }
@@ -3243,5 +3680,236 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn auto_join_n_gt_1_rejects_internal_guardian_before_any_tcp_connection() {
+        use scruple_cash_core::{
+            compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+            FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork, TreesInfo,
+            SUITE_PQ_STARK_BLAKE3,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let (tmp_dir, wallet_path) = temp_wallet_path("autojoin_n2_ssrf_canary");
+        let (l1_wallet, _phrase) = L1Wallet::create_new();
+
+        // Internal canary listener representing a private RPC/metadata service that MUST NEVER
+        // receive a single TCP connection during `auto_join_token_gateway`.
+        let canary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let canary_addr = canary_listener.local_addr().unwrap();
+        canary_listener.set_nonblocking(true).unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_srv = Arc::clone(&canary_hits);
+
+        let bootstrap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bootstrap_addr = bootstrap_listener.local_addr().unwrap();
+        bootstrap_listener.set_nonblocking(true).unwrap();
+        let bootstrap_url = format!("http://{bootstrap_addr}");
+
+        let make_guardian = |id: u8, seed: u8, url: String| {
+            let (cold_pk, _) = crate::crypto::generate_keypair_from_seed([seed; 32]);
+            let (hot_pk, _) = crate::crypto::generate_keypair_from_seed([seed.wrapping_add(1); 32]);
+            GuardianDescriptor {
+                guardian_id: id,
+                name: format!("g{id}"),
+                url,
+                mldsa65_pk: vec![seed; 1952],
+                cold_master_pk: cold_pk,
+                hot_master_pk: hot_pk,
+            }
+        };
+
+        // 3-of-3 BFT federated mint where guardian #1 advertises a forbidden loopback canary URL.
+        let guardians = vec![
+            make_guardian(0, 0x41, "https://1.1.1.1:443".into()),
+            make_guardian(1, 0x51, format!("http://{canary_addr}")),
+            make_guardian(2, 0x61, "https://1.0.0.1:443".into()),
+        ];
+        let fed_id = compute_federation_id(3, 3, SUITE_PQ_STARK_BLAKE3, &guardians).unwrap();
+        let info = FederationInfo {
+            federation_id: fed_id,
+            network: CoreNetwork::Testnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: CustodyConfig {
+                mode: CustodyMode::FederatedXsl2Tiered,
+                threshold: 3,
+                guardians_total: 3,
+                guardians,
+                cold_vault_addrs: vec![],
+                hot_pool_addrs: vec![],
+                hot_pool_cap_grains: 0,
+                hot_hourly_rate_limit_grains: 0,
+                hot_daily_rate_limit_grains: 0,
+                hot_refill_threshold_grains: 0,
+            },
+            trees: TreesInfo {
+                active_tree_id: 0,
+                retired_trees: vec![],
+            },
+            fees: FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 5_000,
+            },
+            limits: MintLimits {
+                min_mint_grains: 5_000,
+                max_mint_grains: 100_000_000_000,
+                min_melt_grains: 5_000,
+                max_melt_grains: 50_000_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 120,
+                melt_timeout_secs: 86_400,
+                late_deposit_monitor_secs: 2_592_000,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_750_000_000,
+            bft_epoch_seq: None,
+        };
+        let info_body = serde_json::to_string(&info).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_boot = Arc::clone(&done);
+        let done_canary = Arc::clone(&done);
+
+        let boot_srv = thread::spawn(move || {
+            while !done_boot.load(Ordering::Relaxed) {
+                match bootstrap_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            info_body.len(),
+                            info_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let canary_srv = thread::spawn(move || {
+            while !done_canary.load(Ordering::Relaxed) {
+                match canary_listener.accept() {
+                    Ok((_s, _)) => {
+                        canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        // Allow loopback for the mock bootstrap server while enforcing strict public guardian
+        // validation on all advertised guardian URLs (simulating a malicious public gateway
+        // advertising an internal guardian URL in `/v1/info`).
+        let err = session
+            .auto_join_token_gateway_inner(
+                &bootstrap_url,
+                &hex::encode(fed_id),
+                fed_id,
+                false,
+                true,
+            )
+            .expect_err("must reject forbidden internal guardian URL in N>1 federation");
+        assert!(
+            matches!(err, EcashError::InvalidToken(_)),
+            "expected InvalidToken, got: {err:?}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "internal canary listener MUST NOT receive any TCP connection"
+        );
+        assert!(session.snapshot().federations.is_empty());
+
+        drop(session);
+        done.store(true, Ordering::Relaxed);
+        boot_srv.join().unwrap();
+        canary_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pinned_http_get_json_rejects_redirects_without_following() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let redir_url = format!("http://{redir_addr}");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_target = Arc::clone(&done);
+        let target_srv = thread::spawn(move || {
+            while !done_target.load(Ordering::Relaxed) {
+                match target.accept() {
+                    Ok((_s, _)) => {
+                        target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let redir_srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = redir.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ep = resolve_pinned_gateway_endpoint(&redir_url, false).unwrap();
+        let err = pinned_http_get_json::<serde_json::Value>(&ep, "/v1/info")
+            .expect_err("302 redirect must be rejected");
+        assert!(
+            err.to_string().contains("HTTP 302"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must NEVER be contacted"
+        );
+
+        done.store(true, Ordering::Relaxed);
+        redir_srv.join().unwrap();
+        target_srv.join().unwrap();
     }
 }

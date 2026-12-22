@@ -2150,10 +2150,7 @@ pub fn run_pool_miner_with_telemetry(
                 match ws.read() {
                     Ok(Message::Text(txt)) => {
                         let parsed = match serde_json::from_str::<PoolServerMsg>(&txt) {
-                            Ok(msg) => {
-                                last_rx = Instant::now();
-                                msg
-                            }
+                            Ok(msg) => msg,
                             Err(e) => {
                                 eprintln!(
                                     "[pool-miner] malformed pool frame: {}",
@@ -2206,6 +2203,10 @@ pub fn run_pool_miner_with_telemetry(
                                     _ => {}
                                 }
                                 welcomed = true;
+                                last_rx = Instant::now();
+                                // Arm idle watchdog until the first valid Job is actually dispatched
+                                // so a stalled pool sending only Welcome/Pong/bad-Jobs reconnects.
+                                *worker_idle_since.lock().unwrap() = Some(Instant::now());
                                 backoff = base_backoff;
                                 live_share_diff.store(share_difficulty.max(1), Ordering::Relaxed);
                                 eprintln!(
@@ -2242,6 +2243,7 @@ pub fn run_pool_miner_with_telemetry(
                                 );
                                 match parse_job(&msg) {
                                     Ok(job) => {
+                                        last_rx = Instant::now();
                                         let diff = job.share_difficulty;
                                         let target_bits = job.header.target_bits;
                                         let height = if let PoolServerMsg::Job { height, .. } = &msg
@@ -2296,6 +2298,7 @@ pub fn run_pool_miner_with_telemetry(
                                     continue;
                                 }
                                 if share_difficulty > 0 {
+                                    last_rx = Instant::now();
                                     live_share_diff.store(share_difficulty, Ordering::Relaxed);
                                     telemetry.update(|s| s.share_difficulty = share_difficulty);
                                 }
@@ -2314,6 +2317,7 @@ pub fn run_pool_miner_with_telemetry(
                                 if !welcomed {
                                     continue;
                                 }
+                                last_rx = Instant::now();
                                 if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
                                     live_share_diff.store(sd, Ordering::Relaxed);
                                 }
@@ -2373,6 +2377,7 @@ pub fn run_pool_miner_with_telemetry(
                                 if !welcomed {
                                     continue;
                                 }
+                                last_rx = Instant::now();
                                 telemetry.update(|s| {
                                     if let Some(hps) = pool_hps {
                                         s.pool_hps = hps;

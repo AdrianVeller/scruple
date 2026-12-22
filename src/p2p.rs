@@ -5023,18 +5023,16 @@ fn handle_frame(
                             );
                             return;
                         }
-                        let mut st = ctx.state.lock().unwrap();
                         if was_inflight {
+                            let mut st = ctx.state.lock().unwrap();
                             st.failed_block_peers.remove(&block_hash);
-                        }
-                        if let Some(sess) = st.sessions.get_mut(&session_id) {
-                            if was_inflight {
+                            if let Some(sess) = st.sessions.get_mut(&session_id) {
                                 sess.blocks_delivered = sess.blocks_delivered.saturating_add(1);
                                 sess.consecutive_inflight_timeouts = 0;
-                            }
-                            if dup_h > sess.verified_height {
-                                sess.verified_height = dup_h;
-                                sess.best_hash = block_hash;
+                                if dup_h > sess.verified_height {
+                                    sess.verified_height = dup_h;
+                                    sess.best_hash = block_hash;
+                                }
                             }
                         }
                     }
@@ -8043,7 +8041,7 @@ mod tests {
         }
         assert_eq!(ctx.peer_infos()[0].best_height, 2);
 
-        // 3. Peer sends duplicate MSG_BLOCK b3 -> best_height advances to 3.
+        // 3a. Unsolicited duplicate MSG_BLOCK b3 MUST NOT spoof best_height / verified_height.
         write_frame_with_magic(&mut s, params.p2p_magic, MSG_BLOCK, &b3.to_bytes()).unwrap();
         write_frame_with_magic(&mut s, params.p2p_magic, MSG_PING, &2u64.to_le_bytes()).unwrap();
         loop {
@@ -8052,9 +8050,27 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(ctx.peer_infos()[0].best_height, 2);
+        assert_eq!(ctx.peer_infos()[0].misbehavior_score, 0);
+
+        // 3b. Solicited (in-flight) duplicate MSG_BLOCK b3 DOES advance best_height to 3.
+        {
+            let mut st = ctx.state.lock().unwrap();
+            for sess in st.sessions.values_mut() {
+                sess.inflight_blocks.insert(h3, Instant::now());
+            }
+        }
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_BLOCK, &b3.to_bytes()).unwrap();
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_PING, &3u64.to_le_bytes()).unwrap();
+        loop {
+            let (k, _) = read_frame_with_magic(&mut s, params.p2p_magic).unwrap();
+            if k == MSG_PONG {
+                break;
+            }
+        }
         assert_eq!(ctx.peer_infos()[0].best_height, 3);
         assert_eq!(ctx.peer_infos()[0].misbehavior_score, 0);
-        let _ = (h2, h3);
+        let _ = h2;
 
         drop(s);
         ctx.shutdown();
@@ -10053,10 +10069,11 @@ mod tests {
         let mut fork_parent_hash = [0u8; 32];
         let mut fork_parent_ts = 0u64;
         let mut expected_child_bits = 0u32;
-
-        {
+        let (genesis_hash, genesis_ts, genesis_child_bits) = {
             let mut chain = ctx.chain.lock().unwrap();
-            let genesis_hdr = chain.get_header(&chain.tip_hash()).unwrap();
+            let g_hash = chain.tip_hash();
+            let genesis_hdr = chain.get_header(&g_hash).unwrap();
+            let g_child_bits = next_target_bits(&chain.params, std::slice::from_ref(&genesis_hdr));
             for h in 1..=10 {
                 let (blk, _, _) = chain.mine_one_block(miner, &mut pow).unwrap();
                 if h == 1 {
@@ -10066,11 +10083,51 @@ mod tests {
                         next_target_bits(&chain.params, &[genesis_hdr.clone(), blk.header.clone()]);
                 }
             }
-        }
+            (g_hash, genesis_hdr.timestamp, g_child_bits)
+        };
 
-        // Construct an unmined (invalid-PoW!) side-branch block off height 1 (fork_depth = 9 > 6)
-        // with valid version, timestamp, and expected target_bits. It MUST fail with
-        // `LowWorkSideBranch` strictly BEFORE invoking RandomX (`p2p_pow.computed` stays empty).
+        // 1. Unmined 86-byte side-branch block off genesis (fork_depth = 10 > 6): MUST reject in
+        //    O(1) with ZERO `find_reorg_path` scans and ZERO RandomX PoW invocations.
+        let genesis_fork_block = Block {
+            header: BlockHeader {
+                version: BLOCK_VERSION,
+                prev_hash: genesis_hash,
+                merkle_root: [0x88u8; 32],
+                timestamp: genesis_ts + 1,
+                target_bits: genesis_child_bits,
+                nonce: 0,
+            },
+            transactions: Vec::new(),
+        };
+        ctx.p2p_pow.lock().unwrap().computed.clear();
+        ctx.chain
+            .lock()
+            .unwrap()
+            .find_reorg_path_calls
+            .store(0, Ordering::SeqCst);
+        let err_gen = ctx
+            .add_block_raw(genesis_fork_block)
+            .expect_err("deep genesis low-work side branch must be rejected");
+        assert!(
+            matches!(err_gen, ChainError::LowWorkSideBranch { fork_depth: 10 }),
+            "expected LowWorkSideBranch(10) before PoW/reorg scan, got: {err_gen:?}"
+        );
+        assert!(
+            ctx.p2p_pow.lock().unwrap().computed.is_empty(),
+            "LowWorkSideBranch must NEVER run RandomX PoW"
+        );
+        assert_eq!(
+            ctx.chain
+                .lock()
+                .unwrap()
+                .find_reorg_path_calls
+                .load(Ordering::SeqCst),
+            0,
+            "LowWorkSideBranch must NEVER call O(height) find_reorg_path"
+        );
+
+        // 2. Unmined side-branch block off height 1 (fork_depth = 9 > 6): also ZERO PoW and ZERO
+        //    `find_reorg_path` scans.
         let side_block = Block {
             header: BlockHeader {
                 version: BLOCK_VERSION,
@@ -10094,6 +10151,15 @@ mod tests {
         assert!(
             ctx.p2p_pow.lock().unwrap().computed.is_empty(),
             "LowWorkSideBranch must NEVER run RandomX PoW"
+        );
+        assert_eq!(
+            ctx.chain
+                .lock()
+                .unwrap()
+                .find_reorg_path_calls
+                .load(Ordering::SeqCst),
+            0,
+            "LowWorkSideBranch must NEVER call O(height) find_reorg_path"
         );
     }
 
@@ -10162,7 +10228,7 @@ mod tests {
         }
 
         // 1. Unsolicited valid duplicate block (`was_inflight == false`) MUST NOT increment
-        //    `blocks_delivered` or reset `consecutive_inflight_timeouts` (staller eviction guard).
+        //    `blocks_delivered`, reset `consecutive_inflight_timeouts`, or spoof `verified_height`.
         handle_frame(
             &ctx,
             session_id,
@@ -10175,6 +10241,7 @@ mod tests {
             let sess = st.sessions.get(&session_id).unwrap();
             assert_eq!(sess.blocks_delivered, 0);
             assert_eq!(sess.consecutive_inflight_timeouts, 2);
+            assert_eq!(sess.verified_height, 0);
             assert!(!st.is_banned(remote_ip));
         }
 

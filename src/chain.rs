@@ -461,6 +461,8 @@ pub struct ChainState {
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
+    #[cfg(test)]
+    pub(crate) find_reorg_path_calls: AtomicU64,
 }
 
 impl ChainState {
@@ -621,6 +623,8 @@ impl ChainState {
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
+            #[cfg(test)]
+            find_reorg_path_calls: AtomicU64::new(0),
         })
     }
 
@@ -2100,6 +2104,9 @@ impl ChainState {
         &self,
         parent_hash: Hash32,
     ) -> Result<(u64, Vec<Hash32>, Vec<Hash32>), ChainError> {
+        #[cfg(test)]
+        self.find_reorg_path_calls.fetch_add(1, Ordering::SeqCst);
+
         // Walk back from `parent_hash` until hitting a block on `ACTIVE_HEIGHT_TABLE`.
         let mut side_rev = Vec::new();
         let mut cursor = parent_hash;
@@ -3575,82 +3582,113 @@ impl ChainState {
     // Block connection & undo-log reorg engine
     // -----------------------------------------------------------------------
 
-    /// Evaluate the side-branch / reorg acceptance gate using cheap header-only lookups strictly
-    /// BEFORE RandomX PoW verification and Merkle root hashing so low-work side branches can never
-    /// trigger RandomX cache rebuilds or heavy work.
+    /// Strictly O(1)-bounded pre-PoW side-branch gate (at most `MAX_SHALLOW_SIDE_BRANCH_DEPTH`
+    /// ancestor lookups, ZERO `find_reorg_path` rollback-vector scans).
     ///
-    /// Returns `Ok(None)` when `parent.hash == self.tip_hash()`, or
-    /// `Ok(Some((fork_height, rollback_hashes, side_hashes, staged_only)))` for an accepted side
-    /// branch / reorg.
-    #[allow(clippy::type_complexity)]
-    fn check_side_branch_gate(
+    /// Rejects deep or non-competitive low-work side branches BEFORE running RandomX PoW,
+    /// Merkle root hashing, or `find_reorg_path`, preventing an attacker from forcing either
+    /// RandomX cache thrashing OR O(chain_height) datastore scans under the global chain mutex.
+    fn check_side_branch_pre_pow_gate(
         &self,
         hash: Hash32,
         parent: &StoredHeaderEntry,
         height: u64,
         cum_work: U256,
-    ) -> Result<Option<(u64, Vec<Hash32>, Vec<Hash32>, bool)>, ChainError> {
+    ) -> Result<(), ChainError> {
         if parent.hash == self.tip_hash() {
-            return Ok(None);
+            return Ok(());
         }
-        let became_tip = cum_work > self.tip_entry.cum_work;
-        let (fork_height, rollback_hashes, side_hashes) = self.find_reorg_path(parent.hash)?;
-
-        if !rollback_hashes.is_empty() && fork_height + 1 < self.pruned_below_height {
-            return Err(ChainError::PrunedReorg {
-                fork_height,
-                pruned_below: self.pruned_below_height,
-            });
+        if cum_work > self.tip_entry.cum_work {
+            return Ok(());
         }
-
         let on_heavier_best_header_chain = self.best_header_entry.cum_work
             > self.tip_entry.cum_work
             && self
                 .store
                 .get_best_header_hash_at(height)?
                 .is_some_and(|h| h == hash);
-
-        if !became_tip && on_heavier_best_header_chain {
-            return Ok(Some((fork_height, rollback_hashes, side_hashes, true)));
+        if on_heavier_best_header_chain {
+            return Ok(());
         }
 
-        if !became_tip {
-            let fork_depth = rollback_hashes.len() as u64;
-            let fork_work = self
-                .store
-                .get_active_hash_at(fork_height)?
-                .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
-                .map(|e| e.cum_work)
-                .unwrap_or(U256::ZERO);
-            let cmp_height = height.min(self.tip_entry.height);
-            let active_cmp_work = self
-                .store
-                .get_active_hash_at(cmp_height)?
-                .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
-                .map(|e| e.cum_work)
-                .unwrap_or(self.tip_entry.cum_work);
-            let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
-            let side_work_since_fork = cum_work.saturating_sub(fork_work);
-            let competitive_work =
-                side_work_since_fork.saturating_add(side_work_since_fork) >= active_work_since_fork;
-            let in_shallow_window = fork_depth <= MAX_SHALLOW_SIDE_BRANCH_DEPTH
-                && (side_hashes.len() as u64) < MAX_SHALLOW_SIDE_BRANCH_DEPTH
-                && competitive_work
-                && parent.is_body_validated();
-            if !in_shallow_window {
-                return Err(ChainError::LowWorkSideBranch { fork_depth });
+        // Non-winning side branch not on a heavier PoW-verified header chain: it can ONLY be
+        // accepted if it falls within the shallow competitive window (fork_depth <= 6, side_len < 6,
+        // parent body validated). Short-circuit in O(1) without calling `find_reorg_path`.
+        let tip_height = self.tip_entry.height;
+        if !parent.is_body_validated() {
+            return Err(ChainError::LowWorkSideBranch {
+                fork_depth: tip_height.saturating_sub(parent.height),
+            });
+        }
+        let min_fork_height = tip_height.saturating_sub(MAX_SHALLOW_SIDE_BRANCH_DEPTH);
+        if parent.height < min_fork_height {
+            return Err(ChainError::LowWorkSideBranch {
+                fork_depth: tip_height.saturating_sub(parent.height),
+            });
+        }
+
+        // Walk back at most `MAX_SHALLOW_SIDE_BRANCH_DEPTH` headers to locate the active ancestor.
+        let mut cursor = parent.clone();
+        let mut side_len: u64 = 0;
+        let fork_height = loop {
+            if self.store.get_active_hash_at(cursor.height)? == Some(cursor.hash) {
+                break cursor.height;
             }
+            side_len += 1;
+            if side_len >= MAX_SHALLOW_SIDE_BRANCH_DEPTH || cursor.height == 0 {
+                return Err(ChainError::LowWorkSideBranch {
+                    fork_depth: tip_height.saturating_sub(cursor.height),
+                });
+            }
+            cursor = self
+                .store
+                .get_header_entry(&cursor.header.prev_hash)?
+                .ok_or(ChainError::UnknownParent)?;
+            if cursor.height < min_fork_height {
+                return Err(ChainError::LowWorkSideBranch {
+                    fork_depth: tip_height.saturating_sub(cursor.height),
+                });
+            }
+        };
+
+        let fork_depth = tip_height.saturating_sub(fork_height);
+        if fork_depth > 0 && fork_height + 1 < self.pruned_below_height {
+            return Err(ChainError::PrunedReorg {
+                fork_height,
+                pruned_below: self.pruned_below_height,
+            });
         }
 
-        Ok(Some((fork_height, rollback_hashes, side_hashes, false)))
+        let fork_work = self
+            .store
+            .get_active_hash_at(fork_height)?
+            .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
+            .map(|e| e.cum_work)
+            .unwrap_or(U256::ZERO);
+        let cmp_height = height.min(tip_height);
+        let active_cmp_work = self
+            .store
+            .get_active_hash_at(cmp_height)?
+            .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
+            .map(|e| e.cum_work)
+            .unwrap_or(self.tip_entry.cum_work);
+        let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
+        let side_work_since_fork = cum_work.saturating_sub(fork_work);
+        let competitive_work =
+            side_work_since_fork.saturating_add(side_work_since_fork) >= active_work_since_fork;
+        if !competitive_work {
+            return Err(ChainError::LowWorkSideBranch { fork_depth });
+        }
+
+        Ok(())
     }
 
     /// Cheap, zero-RandomX preflight for `add_block` intended to run under a brief `ChainState`
     /// lock so P2P can run RandomX PoW off-lock using `VerifiedPowCache`.
     ///
     /// Evaluates size bounds, invalidation flags, duplicate/parent checks, version/MTP/LWMA
-    /// checks, and the `LowWorkSideBranch` gate strictly BEFORE returning `Some(PreparedHeader)`.
-    /// Returns `Ok(None)` when the header is already consensus-validated in storage.
+    /// checks, and the O(1)-bounded `LowWorkSideBranch` gate strictly BEFORE returning
+    /// `Some(PreparedHeader)`. Returns `Ok(None)` when the header is already stored.
     pub fn prepare_block_pow(&self, block: &Block) -> Result<Option<PreparedHeader>, ChainError> {
         let raw_bytes_len = block.to_bytes().len();
         if raw_bytes_len > MAX_BLOCK_SIZE {
@@ -3688,13 +3726,13 @@ impl ChainState {
             if e.header != block.header {
                 return Err(ChainError::InvalidPow);
             }
-            let _ = self.check_side_branch_gate(hash, &parent, e.height, e.cum_work)?;
+            self.check_side_branch_pre_pow_gate(hash, &parent, e.height, e.cum_work)?;
             return Ok(None);
         }
 
         let (height, cum_work, seed) =
             self.validate_header_cheap_against_parent(&block.header, &parent)?;
-        let _ = self.check_side_branch_gate(hash, &parent, height, cum_work)?;
+        self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
 
         Ok(Some(PreparedHeader {
             entry: StoredHeaderEntry {
@@ -3760,8 +3798,8 @@ impl ChainState {
             return Err(ChainError::UnknownParent);
         }
 
-        // Evaluate cheap header checks AND the `LowWorkSideBranch` gate strictly BEFORE running
-        // RandomX PoW or Merkle root hashing.
+        // Evaluate cheap header checks AND the O(1)-bounded `LowWorkSideBranch` gate strictly
+        // BEFORE running RandomX PoW, Merkle root hashing, or `find_reorg_path`.
         let (height, cum_work, pow_seed_to_verify) = if let Some(ref e) = existing {
             // Header was already validated via `add_header` (exact 85-byte header match).
             if e.header != block.header {
@@ -3774,7 +3812,7 @@ impl ChainState {
             (h, cw, Some(seed))
         };
 
-        let side_branch = self.check_side_branch_gate(hash, &parent, height, cum_work)?;
+        self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
 
         if let Some(seed) = pow_seed_to_verify {
             if verified_pow != Some((seed, hash)) {
@@ -3813,56 +3851,73 @@ impl ChainState {
             }
         }
 
+        let extends_tip = parent.hash == self.tip_hash();
         let became_tip = cum_work > self.tip_entry.cum_work;
 
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
         let mut confirmed_txids: Vec<Hash32> = Vec::new();
         let mut staged_only = false;
-        let active_update = match side_branch {
-            None => {
-                // Fast path: directly extend the active tip with zero UTXO cloning.
-                let mut overlay = UtxoOverlay::new(&self.store);
-                let undo =
-                    match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)
-                    {
-                        Ok(u) => u,
-                        Err(e) => {
-                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
-                                self.mark_header_invalid(hash)?;
-                            }
-                            return Err(e);
+        let active_update = if extends_tip {
+            // Fast path: directly extend the active tip with zero UTXO cloning.
+            let mut overlay = UtxoOverlay::new(&self.store);
+            let undo =
+                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                            self.mark_header_invalid(hash)?;
                         }
-                    };
-                if became_tip {
-                    confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
-                    let (utxos_removed, utxos_added) = overlay.into_diff();
-                    let txindex_update = if self.txindex {
-                        let added = block
-                            .transactions
-                            .iter()
-                            .enumerate()
-                            .map(|(i, tx)| (tx.txid(), height, i as u32))
-                            .collect();
-                        Some((Vec::new(), added))
-                    } else {
-                        None
-                    };
-                    Some(ActiveChainUpdate {
-                        old_tip_height: self.tip_entry.height,
-                        new_tip_hash: hash,
-                        new_tip_height: height,
-                        active_height_updates: vec![(height, hash)],
-                        undo_entries: vec![(hash, undo)],
-                        utxos_removed,
-                        utxos_added,
-                        txindex_update,
-                        validated_side_hashes: Vec::new(),
-                    })
+                        return Err(e);
+                    }
+                };
+            if became_tip {
+                confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
+                let (utxos_removed, utxos_added) = overlay.into_diff();
+                let txindex_update = if self.txindex {
+                    let added = block
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tx)| (tx.txid(), height, i as u32))
+                        .collect();
+                    Some((Vec::new(), added))
                 } else {
                     None
-                }
+                };
+                Some(ActiveChainUpdate {
+                    old_tip_height: self.tip_entry.height,
+                    new_tip_hash: hash,
+                    new_tip_height: height,
+                    active_height_updates: vec![(height, hash)],
+                    undo_entries: vec![(hash, undo)],
+                    utxos_removed,
+                    utxos_added,
+                    txindex_update,
+                    validated_side_hashes: Vec::new(),
+                })
+            } else {
+                None
             }
-            Some((_fork_height, _rollback_hashes, _side_hashes, true)) => {
+        } else {
+            // Side branch or reorg (PoW + Merkle root ALREADY verified above): compute full reorg
+            // path ONCE.
+            let (fork_height, rollback_hashes, side_hashes) = self.find_reorg_path(parent.hash)?;
+
+            if !rollback_hashes.is_empty() && fork_height + 1 < self.pruned_below_height {
+                return Err(ChainError::PrunedReorg {
+                    fork_height,
+                    pruned_below: self.pruned_below_height,
+                });
+            }
+
+            let on_heavier_best_header_chain = self.best_header_entry.cum_work
+                > self.tip_entry.cum_work
+                && self
+                    .store
+                    .get_best_header_hash_at(height)?
+                    .is_some_and(|h| h == hash);
+
+            if !became_tip && on_heavier_best_header_chain {
                 // Headers-first reorg in progress: this block lies on a PoW-verified competing
                 // header chain whose tip already outweighs our active tip. Stage its raw body
                 // (`FLAG_HAS_BODY` without `FLAG_BODY_VALIDATED`) so we perform ONE linear
@@ -3870,8 +3925,7 @@ impl ChainState {
                 // O(k^2) repeated rollbacks/SQIsign replays on every intermediate block.
                 staged_only = true;
                 None
-            }
-            Some((fork_height, rollback_hashes, side_hashes, false)) => {
+            } else {
                 let mut overlay = UtxoOverlay::new(&self.store);
                 let mut txindex_removed: Vec<Hash32> = Vec::new();
                 let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();

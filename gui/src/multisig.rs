@@ -2548,23 +2548,6 @@ pub fn detect_partial_tx_broadcast(
     None
 }
 
-/// Build a `SpendBroadcastCelebration` summarizing the sent amount & recipient before clearing
-/// the completed `PartialTx`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn build_spend_celebration(
-    partial: &PartialTx,
-    network: Network,
-    confirmed_height: Option<u64>,
-    via_phone: bool,
-) -> SpendBroadcastCelebration {
-    let desc_hashes: HashSet<Hash32> = partial
-        .multisig_descriptors
-        .iter()
-        .filter_map(|d| d.addr_hash().ok())
-        .collect();
-    build_spend_celebration_for_hashes(partial, network, &desc_hashes, confirmed_height, via_phone)
-}
-
 /// Build a `SpendBroadcastCelebration`, treating any output to `vault_own_hashes` (including a
 /// fresh rotating odd change address!) as internal vault change rather than an external recipient.
 ///
@@ -4032,7 +4015,14 @@ mod tests {
             Some(SpendBroadcastStatus::InMempool)
         );
 
-        let cel = build_spend_celebration(&desktop_ptx, Network::Devnet, None, true);
+        let own_hashes: HashSet<Hash32> = [vault_hash].into_iter().collect();
+        let cel = build_spend_celebration_for_hashes(
+            &desktop_ptx,
+            Network::Devnet,
+            &own_hashes,
+            None,
+            true,
+        );
         assert_eq!(cel.amount_grains, 750_000);
         assert!(cel.via_phone);
         assert!(cel
