@@ -3701,7 +3701,7 @@ impl ChainState {
                 "block was previously marked invalid".into(),
             ));
         }
-        if self.has_invalid_ancestor(block.header.prev_hash)? {
+        if self.invalid_headers.contains(&block.header.prev_hash) {
             return Err(ChainError::InvalidBlock(
                 "block builds on an invalidated ancestor".into(),
             ));
@@ -3727,12 +3727,22 @@ impl ChainState {
                 return Err(ChainError::InvalidPow);
             }
             self.check_side_branch_pre_pow_gate(hash, &parent, e.height, e.cum_work)?;
+            if self.has_invalid_ancestor(block.header.prev_hash)? {
+                return Err(ChainError::InvalidBlock(
+                    "block builds on an invalidated ancestor".into(),
+                ));
+            }
             return Ok(None);
         }
 
         let (height, cum_work, seed) =
             self.validate_header_cheap_against_parent(&block.header, &parent)?;
         self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
+        if self.has_invalid_ancestor(block.header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
 
         Ok(Some(PreparedHeader {
             entry: StoredHeaderEntry {
@@ -3776,7 +3786,7 @@ impl ChainState {
                 "block was previously marked invalid".into(),
             ));
         }
-        if self.has_invalid_ancestor(block.header.prev_hash)? {
+        if self.invalid_headers.contains(&block.header.prev_hash) {
             return Err(ChainError::InvalidBlock(
                 "block builds on an invalidated ancestor".into(),
             ));
@@ -3799,7 +3809,7 @@ impl ChainState {
         }
 
         // Evaluate cheap header checks AND the O(1)-bounded `LowWorkSideBranch` gate strictly
-        // BEFORE running RandomX PoW, Merkle root hashing, or `find_reorg_path`.
+        // BEFORE running full ancestor scans, RandomX PoW, Merkle root hashing, or `find_reorg_path`.
         let (height, cum_work, pow_seed_to_verify) = if let Some(ref e) = existing {
             // Header was already validated via `add_header` (exact 85-byte header match).
             if e.header != block.header {
@@ -3813,6 +3823,11 @@ impl ChainState {
         };
 
         self.check_side_branch_pre_pow_gate(hash, &parent, height, cum_work)?;
+        if self.has_invalid_ancestor(block.header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
 
         if let Some(seed) = pow_seed_to_verify {
             if verified_pow != Some((seed, hash)) {

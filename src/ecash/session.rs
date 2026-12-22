@@ -496,8 +496,11 @@ fn resolve_pinned_gateway_endpoint(
         )));
     }
 
+    let scheme = if parsed.is_https { "https" } else { "http" };
+    let canonical_url = format!("{scheme}://{host_header}{}", parsed.base_path);
+
     Ok(PinnedGatewayEndpoint {
-        normalized_url: normalized,
+        normalized_url: canonical_url,
         is_https: parsed.is_https,
         host: host_no_dot.to_string(),
         host_header,
@@ -515,31 +518,269 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, EcashError> {
                 "malformed chunked HTTP response from gateway".into(),
             ));
         };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+        let header_end = pos
+            .checked_add(rel_crlf)
+            .ok_or_else(|| EcashError::InvalidToken("chunked header offset overflow".into()))?;
+        let size_line = std::str::from_utf8(&raw[pos..header_end])
             .map_err(|_| EcashError::InvalidToken("invalid chunked header UTF-8".into()))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| EcashError::InvalidToken("invalid chunked size hex".into()))?;
-        pos += rel_crlf + 2;
+        pos = header_end
+            .checked_add(2)
+            .ok_or_else(|| EcashError::InvalidToken("chunked body offset overflow".into()))?;
         if chunk_len == 0 {
             return Ok(out);
         }
-        if pos.saturating_add(chunk_len + 2) > raw.len() {
+        if chunk_len > MAX_AUTOJOIN_HTTP_BYTES {
+            return Err(EcashError::InvalidToken(
+                "gateway HTTP chunk exceeded size cap".into(),
+            ));
+        }
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| EcashError::InvalidToken("chunked HTTP length overflow".into()))?;
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| EcashError::InvalidToken("chunked HTTP terminator overflow".into()))?;
+        if next_pos > raw.len() {
             return Err(EcashError::InvalidToken(
                 "truncated chunked HTTP response from gateway".into(),
             ));
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        if out.len() > MAX_AUTOJOIN_HTTP_BYTES {
+        if &raw[chunk_end..next_pos] != b"\r\n" {
+            return Err(EcashError::InvalidToken(
+                "chunked HTTP response missing trailing CRLF".into(),
+            ));
+        }
+        if out.len().saturating_add(chunk_len) > MAX_AUTOJOIN_HTTP_BYTES {
             return Err(EcashError::InvalidToken(
                 "gateway HTTP response exceeded size cap".into(),
             ));
         }
-        pos += chunk_len + 2;
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = next_pos;
     }
     Err(EcashError::InvalidToken(
         "unterminated chunked HTTP response from gateway".into(),
     ))
+}
+
+/// Validate a single `/v1/info` response against expected network, `federation_id`, quorum
+/// integrity, and tree-state consistency (mirroring `scruple-cash-wallet::validate_single_info`).
+fn validate_single_autojoin_info(
+    info: &FederationInfo,
+    expected_net: Network,
+    expected_fed_id: &str,
+    expected_fed_hash: Hash32,
+    source_label: &str,
+) -> Result<(), EcashError> {
+    if info.network != to_core_network(expected_net) {
+        return Err(EcashError::InvalidArgument(format!(
+            "token mint network '{}' does not match active network '{}'",
+            info.network,
+            expected_net.as_str()
+        )));
+    }
+    if info.federation_id != expected_fed_hash {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway '{source_label}' returned federation_id {} which does not match token fed_id {expected_fed_id}",
+            hex::encode(info.federation_id),
+        )));
+    }
+    verify_federation_info(info)?;
+    if info
+        .trees
+        .retired_trees
+        .iter()
+        .any(|t| t.tree_id == info.trees.active_tree_id)
+    {
+        return Err(EcashError::InvalidToken(format!(
+            "gateway '{source_label}' returned inconsistent /v1/info: active_tree_id {} also listed in retired_trees",
+            info.trees.active_tree_id
+        )));
+    }
+    Ok(())
+}
+
+/// Deterministic BLAKE3 commitment over all security-critical fields of `FederationInfo`
+/// (matching `scruple-cash-wallet::federation_info_quorum_digest`), binding guardian ID-to-key
+/// mappings, fees, limits, L1 policy, vault addresses, status, migration metadata, and (when
+/// `include_trees` is true) active & retired trees.
+fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> Hash32 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"scruple-wallet-info-quorum-v1");
+    h.update(&info.federation_id);
+    h.update(&[
+        info.suite_id,
+        info.custody.threshold,
+        info.custody.guardians_total,
+    ]);
+    let net_bytes = info.network.to_string();
+    h.update(&(net_bytes.len() as u32).to_le_bytes());
+    h.update(net_bytes.as_bytes());
+    h.update(&[match info.custody.mode {
+        scruple_cash_core::CustodyMode::FederatedXsl2Tiered => 1,
+        scruple_cash_core::CustodyMode::SingleNodeDev => 2,
+    }]);
+    h.update(&[match info.status {
+        scruple_cash_core::FederationStatus::Active => 1,
+        scruple_cash_core::FederationStatus::Migrating => 2,
+    }]);
+    match info.migration_target_fed_id {
+        Some(target) => {
+            h.update(&[1]);
+            h.update(&target);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match info.migration_deadline_unix {
+        Some(dl) => {
+            h.update(&[1]);
+            h.update(&dl.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+
+    let mut guardians: Vec<_> = info.custody.guardians.iter().collect();
+    guardians.sort_by_key(|g| g.guardian_id);
+    h.update(&(guardians.len() as u32).to_le_bytes());
+    for g in guardians {
+        h.update(&[g.guardian_id]);
+        h.update(&(g.mldsa65_pk.len() as u32).to_le_bytes());
+        h.update(&g.mldsa65_pk);
+        h.update(&g.cold_master_pk);
+        h.update(&g.hot_master_pk);
+    }
+
+    let hash_str_slice = |h: &mut blake3::Hasher, list: &[String]| {
+        h.update(&(list.len() as u32).to_le_bytes());
+        for s in list {
+            h.update(&(s.len() as u32).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+    };
+    hash_str_slice(&mut h, &info.custody.cold_vault_addrs);
+    hash_str_slice(&mut h, &info.custody.hot_pool_addrs);
+    h.update(&info.custody.hot_pool_cap_grains.to_le_bytes());
+    h.update(&info.custody.hot_hourly_rate_limit_grains.to_le_bytes());
+    h.update(&info.custody.hot_daily_rate_limit_grains.to_le_bytes());
+    h.update(&info.custody.hot_refill_threshold_grains.to_le_bytes());
+
+    h.update(&info.fees.swap_fee_grains.to_le_bytes());
+    h.update(&info.fees.min_melt_fee_reserve_grains.to_le_bytes());
+
+    h.update(&info.limits.min_mint_grains.to_le_bytes());
+    h.update(&info.limits.max_mint_grains.to_le_bytes());
+    h.update(&info.limits.min_melt_grains.to_le_bytes());
+    h.update(&info.limits.max_melt_grains.to_le_bytes());
+    h.update(&(info.limits.max_stark_proof_bytes as u64).to_le_bytes());
+    match info.limits.max_total_deposits_grains {
+        Some(cap) => {
+            h.update(&[1]);
+            h.update(&cap.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+
+    h.update(&info.l1_policy.standard_confirmations.to_le_bytes());
+    match info.l1_policy.fast_confirmations {
+        Some(fc) => {
+            h.update(&[1]);
+            h.update(&fc.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.update(&info.l1_policy.fast_mint_max_grains.to_le_bytes());
+    h.update(&info.l1_policy.melt_batch_interval_secs.to_le_bytes());
+    h.update(&info.l1_policy.melt_timeout_secs.to_le_bytes());
+    h.update(&info.l1_policy.late_deposit_monitor_secs.to_le_bytes());
+
+    if include_trees {
+        h.update(&info.trees.active_tree_id.to_le_bytes());
+        let mut retired: Vec<_> = info.trees.retired_trees.iter().collect();
+        retired.sort_by_key(|t| t.tree_id);
+        h.update(&(retired.len() as u32).to_le_bytes());
+        for t in retired {
+            h.update(&t.tree_id.to_le_bytes());
+            h.update(&t.final_root);
+            h.update(&t.leaf_count.to_le_bytes());
+            h.update(&t.retired_at_epoch.to_le_bytes());
+            h.update(&t.sunset_unix.to_le_bytes());
+        }
+    }
+
+    *h.finalize().as_bytes()
+}
+
+/// Extract a quorum-verified `FederationInfo` requiring `>= M` guardians to agree on ALL
+/// security-critical fields (with mid-tree-rotation policy fallback matching upstream
+/// `scruple-cash-wallet::fetch_quorum_verified_info`).
+fn select_quorum_verified_info(
+    valid_infos: &[FederationInfo],
+) -> Result<FederationInfo, EcashError> {
+    if valid_infos.is_empty() {
+        return Err(EcashError::InvalidToken(
+            "all guardians failed /v1/info quorum query".into(),
+        ));
+    }
+
+    // 1. Exact full-quorum agreement on all fields including active & retired trees.
+    let mut by_full: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
+    for info in valid_infos {
+        by_full
+            .entry(federation_info_quorum_digest(info, true))
+            .or_default()
+            .push(info);
+    }
+    if let Some(group) = by_full
+        .into_values()
+        .find(|g| g.len() >= g[0].custody.threshold as usize)
+    {
+        return Ok(group[0].clone());
+    }
+
+    // 2. Mid-tree-rotation fallback: STILL require `>= M` agreement on ALL non-tree
+    //    security-critical fields, then select the highest-support tree state.
+    let mut by_policy: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
+    for info in valid_infos {
+        by_policy
+            .entry(federation_info_quorum_digest(info, false))
+            .or_default()
+            .push(info);
+    }
+    let group = by_policy
+        .into_values()
+        .find(|g| g.len() >= g[0].custody.threshold as usize)
+        .ok_or_else(|| {
+            EcashError::InvalidToken(
+                "insufficient distinct guardians agreeing on /v1/info policy, guardian IDs, and fee schedule (< threshold M)".into(),
+            )
+        })?;
+
+    let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> = BTreeMap::new();
+    for &info in &group {
+        let key = federation_info_quorum_digest(info, true);
+        tree_state_counts
+            .entry(key)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, info.trees.active_tree_id, info));
+    }
+    tree_state_counts
+        .into_values()
+        .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
+        .map(|(_, _, info)| info.clone())
+        .ok_or_else(|| {
+            EcashError::InvalidToken("no consistent /v1/info response matched quorum policy".into())
+        })
 }
 
 fn read_bounded_http_response<R: Read>(mut reader: R) -> Result<Vec<u8>, EcashError> {
@@ -1862,25 +2103,21 @@ impl EcashSession {
         enforce_public_bootstrap: bool,
         enforce_public_guardian_urls: bool,
     ) -> Result<(), EcashError> {
-        let bootstrap_ep = resolve_pinned_gateway_endpoint(gateway_url, enforce_public_bootstrap)?;
+        let mut bootstrap_ep =
+            resolve_pinned_gateway_endpoint(gateway_url, enforce_public_bootstrap)?;
         let mut info: FederationInfo = pinned_http_get_json(&bootstrap_ep, "/v1/info")?;
-        if info.network != to_core_network(self.network) {
-            return Err(EcashError::InvalidArgument(format!(
-                "token mint network '{}' does not match active network '{}'",
-                info.network,
-                self.network.as_str()
-            )));
-        }
-        if info.federation_id != expected_fed_hash {
-            return Err(EcashError::InvalidToken(format!(
-                "gateway '{gateway_url}' returned federation_id {} which does not match token fed_id {expected_fed_id}",
-                hex::encode(info.federation_id),
-            )));
-        }
-        verify_federation_info(&info)?;
+        validate_single_autojoin_info(
+            &info,
+            self.network,
+            expected_fed_id,
+            expected_fed_hash,
+            gateway_url,
+        )?;
 
-        // Validate and resolve ALL advertised guardian URLs BEFORE making any guardian request!
+        // Validate and canonically deduplicate ALL advertised guardian URLs BEFORE making any
+        // guardian request (prevents both N>1 SSRF and URL-alias vote inflation).
         let max_guardians = info.custody.guardians_total as usize;
+        let threshold = (info.custody.threshold as usize).max(1);
         let mut advertised_eps: Vec<PinnedGatewayEndpoint> = Vec::new();
         let mut advertised_seen = BTreeSet::new();
         for guardian in &info.custody.guardians {
@@ -1895,9 +2132,9 @@ impl EcashSession {
         }
 
         let guardian_endpoints: Vec<PinnedGatewayEndpoint> = if max_guardians == 1 {
-            if enforce_public_guardian_urls {
-                // Re-verify the retained bootstrap endpoint also satisfies public guardian policy.
-                let _ = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+            if enforce_public_guardian_urls && !enforce_public_bootstrap {
+                // Re-resolve and keep the validated public endpoint rather than discarding it.
+                bootstrap_ep = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
             }
             vec![bootstrap_ep]
         } else if advertised_eps.len() == max_guardians && max_guardians > 1 {
@@ -1905,8 +2142,8 @@ impl EcashSession {
         } else {
             let mut combined: Vec<PinnedGatewayEndpoint> = Vec::new();
             let mut seen = BTreeSet::new();
-            if enforce_public_guardian_urls {
-                let _ = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+            if enforce_public_guardian_urls && !enforce_public_bootstrap {
+                bootstrap_ep = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
             }
             seen.insert(bootstrap_ep.normalized_url.clone());
             combined.push(bootstrap_ep);
@@ -1921,51 +2158,67 @@ impl EcashSession {
                     combined.len()
                 )));
             }
+            if max_guardians > 1 && combined.len() < threshold {
+                return Err(EcashError::InvalidToken(format!(
+                    "resolved only {} distinct guardian URLs < threshold {threshold} in federated mode",
+                    combined.len()
+                )));
+            }
             combined
         };
 
-        // In federated mode (N > 1), verify quorum agreement on `/v1/info` strictly over pinned IPs.
-        let threshold = (info.custody.threshold as usize).max(1);
+        // In federated mode (N > 1), verify >= M quorum agreement on ALL security-critical
+        // `/v1/info` fields via concurrent pinned-IP fanout.
         if guardian_endpoints.len() > 1 {
-            let mut agreeing = 0usize;
-            let mut best_info: Option<FederationInfo> = None;
+            let results: Vec<Result<FederationInfo, EcashError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = guardian_endpoints
+                    .iter()
+                    .map(|ep| {
+                        s.spawn(move || pinned_http_get_json::<FederationInfo>(ep, "/v1/info"))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(EcashError::InvalidToken(
+                                "guardian /v1/info worker panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            let mut valid_infos: Vec<FederationInfo> = Vec::new();
             let mut last_err: Option<EcashError> = None;
-            for ep in &guardian_endpoints {
-                match pinned_http_get_json::<FederationInfo>(ep, "/v1/info") {
-                    Ok(cand) => {
-                        if cand.federation_id != expected_fed_hash
-                            || cand.network != to_core_network(self.network)
-                            || verify_federation_info(&cand).is_err()
-                        {
-                            continue;
-                        }
-                        agreeing += 1;
-                        if best_info
-                            .as_ref()
-                            .is_none_or(|cur| cand.epoch_id > cur.epoch_id)
-                        {
-                            best_info = Some(cand);
-                        }
-                    }
+            for (ep, res) in guardian_endpoints.iter().zip(results) {
+                match res {
+                    Ok(cand) => match validate_single_autojoin_info(
+                        &cand,
+                        self.network,
+                        expected_fed_id,
+                        expected_fed_hash,
+                        &ep.normalized_url,
+                    ) {
+                        Ok(()) => valid_infos.push(cand),
+                        Err(e) => last_err = Some(e),
+                    },
                     Err(e) => last_err = Some(e),
                 }
             }
-            if agreeing < threshold {
+            if valid_infos.is_empty() {
                 return Err(last_err.unwrap_or_else(|| {
-                    EcashError::InvalidToken(format!(
-                        "quorum /v1/info verification failed ({agreeing}/{threshold} guardians agreed)"
-                    ))
+                    EcashError::InvalidToken("all guardians failed /v1/info quorum query".into())
                 }));
             }
-            if let Some(best) = best_info {
-                info = best;
-            }
+            info = select_quorum_verified_info(&valid_infos)?;
         }
 
-        // Fetch and verify ML-DSA-65 attested Merkle root strictly over pinned IPs.
+        // Fetch and verify ML-DSA-65 attested Merkle root strictly over pinned IPs with
+        // upstream Epoch-0 bootstrap probing, concurrent fanout, and transient retry resilience.
         let tree_id = info.trees.active_tree_id;
         let root_path = format!("/v1/merkle/root/{tree_id}");
-        let min_honest = if guardian_endpoints.len() == 1 {
+        let n_urls = guardian_endpoints.len();
+        let min_honest = if n_urls == 1 {
             1
         } else {
             (info.custody.guardians_total as usize)
@@ -1973,29 +2226,104 @@ impl EcashSession {
                 .saturating_add(1)
                 .max(1)
         };
-        let mut valid_roots: Vec<MerkleRootResponse> = Vec::new();
-        let mut last_root_err: Option<EcashError> = None;
-        for ep in &guardian_endpoints {
-            match pinned_http_get_json::<MerkleRootResponse>(ep, &root_path) {
-                Ok(resp) => {
-                    if resp.tree_id != tree_id || resp.state != TreeState::Active {
-                        last_root_err = Some(EcashError::InvalidToken(format!(
-                            "guardian '{}' returned invalid tree/state for active tree {tree_id}",
-                            ep.normalized_url
-                        )));
-                        continue;
+
+        if info.epoch_id == 0 && n_urls > 1 {
+            for offset in 0..n_urls {
+                let idx = (1 + offset) % n_urls;
+                match pinned_http_get_json::<MerkleRootResponse>(
+                    &guardian_endpoints[idx],
+                    &root_path,
+                ) {
+                    Ok(resp)
+                        if resp.tree_id == tree_id
+                            && resp.state == TreeState::Active
+                            && verify_merkle_root_response(&info, &resp).is_ok() =>
+                    {
+                        std::thread::sleep(Duration::from_millis(300));
+                        break;
                     }
-                    match verify_merkle_root_response(&info, &resp) {
-                        Ok(()) => {
-                            valid_roots.push(resp);
-                            if valid_roots.len() >= threshold {
-                                break;
-                            }
-                        }
-                        Err(e) => last_root_err = Some(EcashError::from(e)),
+                    Ok(_) | Err(_) => {
+                        std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                Err(e) => last_root_err = Some(e),
+            }
+        }
+
+        let mut valid_roots: Vec<MerkleRootResponse> = Vec::new();
+        let mut last_root_err: Option<EcashError> = None;
+        let max_attempts = if n_urls == 1 { 1 } else { 5 };
+        for attempt in 0..max_attempts {
+            valid_roots.clear();
+            let mut non_active_count = 0usize;
+            let results: Vec<Result<MerkleRootResponse, EcashError>> = if n_urls == 1 {
+                vec![pinned_http_get_json::<MerkleRootResponse>(
+                    &guardian_endpoints[0],
+                    &root_path,
+                )]
+            } else {
+                std::thread::scope(|s| {
+                    let rp = root_path.as_str();
+                    let handles: Vec<_> = guardian_endpoints
+                        .iter()
+                        .map(|ep| {
+                            s.spawn(move || pinned_http_get_json::<MerkleRootResponse>(ep, rp))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(EcashError::InvalidToken(
+                                    "guardian merkle root worker panicked".into(),
+                                ))
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+            for (ep, res) in guardian_endpoints.iter().zip(results) {
+                match res {
+                    Ok(resp) => {
+                        if resp.tree_id != tree_id || resp.state != TreeState::Active {
+                            if resp.tree_id == tree_id && resp.state != TreeState::Active {
+                                non_active_count += 1;
+                            }
+                            last_root_err = Some(EcashError::InvalidToken(format!(
+                                "guardian '{}' returned invalid tree/state for active tree {tree_id}",
+                                ep.normalized_url
+                            )));
+                            continue;
+                        }
+                        let already_verified = valid_roots.iter().any(|v| {
+                            v.epoch_id == resp.epoch_id
+                                && v.epoch_timestamp == resp.epoch_timestamp
+                                && v.tree_id == resp.tree_id
+                                && v.leaf_count == resp.leaf_count
+                                && v.anchor_root == resp.anchor_root
+                                && v.guardian_sigs == resp.guardian_sigs
+                        });
+                        if already_verified {
+                            valid_roots.push(resp);
+                        } else {
+                            match verify_merkle_root_response(&info, &resp) {
+                                Ok(()) => valid_roots.push(resp),
+                                Err(e) => last_root_err = Some(EcashError::from(e)),
+                            }
+                        }
+                    }
+                    Err(e) => last_root_err = Some(e),
+                }
+            }
+
+            if valid_roots.len() >= min_honest {
+                break;
+            }
+            if non_active_count >= threshold {
+                break;
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::sleep(Duration::from_millis(400));
             }
         }
         if valid_roots.len() < min_honest {
@@ -3540,10 +3868,11 @@ mod tests {
         )
         .is_ok());
 
-        // Public IP literal works offline via `validate_untrusted_token_gateway_url_with_dns`.
+        // Public IP literal works offline via `validate_untrusted_token_gateway_url_with_dns`
+        // and canonicalizes away the default HTTPS port `:443`.
         assert_eq!(
             validate_untrusted_token_gateway_url_with_dns("https://1.1.1.1:443/").unwrap(),
-            "https://1.1.1.1:443"
+            "https://1.1.1.1"
         );
         assert!(validate_untrusted_token_gateway_url_with_dns("https://127.0.0.1:443").is_err());
         assert!(validate_untrusted_token_gateway_url_with_dns("http://1.1.1.1:443").is_err());
@@ -3911,5 +4240,158 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         redir_srv.join().unwrap();
         target_srv.join().unwrap();
+    }
+
+    #[test]
+    fn select_quorum_verified_info_blocks_byzantine_high_epoch_override_and_retired_active_tree() {
+        use scruple_cash_core::{
+            compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+            FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork,
+            RetiredTreeInfo, TreesInfo, SUITE_PQ_STARK_BLAKE3,
+        };
+
+        let make_guardian = |id: u8, seed: u8| {
+            let (cold_pk, _) = crate::crypto::generate_keypair_from_seed([seed; 32]);
+            let (hot_pk, _) = crate::crypto::generate_keypair_from_seed([seed.wrapping_add(1); 32]);
+            GuardianDescriptor {
+                guardian_id: id,
+                name: format!("g{id}"),
+                url: format!("https://1.1.1.{}:443", id + 1),
+                mldsa65_pk: vec![seed; 1952],
+                cold_master_pk: cold_pk,
+                hot_master_pk: hot_pk,
+            }
+        };
+        let guardians = vec![
+            make_guardian(0, 0x10),
+            make_guardian(1, 0x20),
+            make_guardian(2, 0x30),
+            make_guardian(3, 0x40),
+        ];
+        let fed_id = compute_federation_id(3, 4, SUITE_PQ_STARK_BLAKE3, &guardians).unwrap();
+        let honest = FederationInfo {
+            federation_id: fed_id,
+            network: CoreNetwork::Testnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: CustodyConfig {
+                mode: CustodyMode::FederatedXsl2Tiered,
+                threshold: 3,
+                guardians_total: 4,
+                guardians,
+                cold_vault_addrs: vec!["txsl1zcold".into()],
+                hot_pool_addrs: vec!["txsl1zhot".into()],
+                hot_pool_cap_grains: 1_000_000,
+                hot_hourly_rate_limit_grains: 100_000,
+                hot_daily_rate_limit_grains: 500_000,
+                hot_refill_threshold_grains: 50_000,
+            },
+            trees: TreesInfo {
+                active_tree_id: 2,
+                retired_trees: vec![],
+            },
+            fees: FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 5_000,
+            },
+            limits: MintLimits {
+                min_mint_grains: 5_000,
+                max_mint_grains: 100_000_000_000,
+                min_melt_grains: 5_000,
+                max_melt_grains: 50_000_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 120,
+                melt_timeout_secs: 86_400,
+                late_deposit_monitor_secs: 2_592_000,
+            },
+            epoch_id: 5,
+            epoch_timestamp: 1_750_000_000,
+            bft_epoch_seq: None,
+        };
+
+        // 1. Byzantine guardian tampers fee + inflates unattested epoch_id: honest 3-of-4 quorum MUST win.
+        let mut byzantine = honest.clone();
+        byzantine.epoch_id = 999;
+        byzantine.fees.swap_fee_grains = 50_000;
+        let chosen = select_quorum_verified_info(&[
+            byzantine.clone(),
+            honest.clone(),
+            honest.clone(),
+            honest.clone(),
+        ])
+        .expect("3 honest guardians must form valid quorum");
+        assert_eq!(chosen.fees.swap_fee_grains, 1);
+
+        // 2. Without >= threshold (3) matching digests, selection MUST fail.
+        let mut byzantine2 = honest.clone();
+        byzantine2.custody.cold_vault_addrs = vec!["txsl1zevil".into()];
+        assert!(
+            select_quorum_verified_info(&[honest.clone(), honest.clone(), byzantine, byzantine2])
+                .is_err(),
+            "fewer than threshold agreeing guardians must be rejected"
+        );
+
+        // 3. `validate_single_autojoin_info` MUST reject active_tree_id listed in retired_trees.
+        let mut bad_tree = honest;
+        bad_tree.trees.retired_trees.push(RetiredTreeInfo {
+            tree_id: 2,
+            final_root: [0xAB; 32],
+            leaf_count: 10,
+            retired_at_epoch: 4,
+            sunset_unix: 1_800_000_000,
+        });
+        assert!(validate_single_autojoin_info(
+            &bad_tree,
+            Network::Testnet,
+            &hex::encode(fed_id),
+            fed_id,
+            "https://1.1.1.1"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resolve_pinned_gateway_endpoint_canonicalizes_url_aliases() {
+        let a = resolve_pinned_gateway_endpoint("https://1.1.1.1", true).unwrap();
+        let b = resolve_pinned_gateway_endpoint("https://1.1.1.1:443/", true).unwrap();
+        let c = resolve_pinned_gateway_endpoint("HTTPS://1.1.1.1:443", true).unwrap();
+        let d = resolve_pinned_gateway_endpoint("https://1.1.1.1/", true).unwrap();
+        assert_eq!(a.normalized_url, "https://1.1.1.1");
+        assert_eq!(b.normalized_url, a.normalized_url);
+        assert_eq!(c.normalized_url, a.normalized_url);
+        assert_eq!(d.normalized_url, a.normalized_url);
+
+        let custom = resolve_pinned_gateway_endpoint("HTTPS://1.1.1.1:8443/mint/", true).unwrap();
+        assert_eq!(custom.normalized_url, "https://1.1.1.1:8443/mint");
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_and_malformed_chunks_without_panicking() {
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+        for bad in [
+            b"ffffffffffffffff\r\n".as_slice(),
+            b"7fffffffffffffff\r\n".as_slice(),
+            b"fffffffffffffffe\r\nab\r\n".as_slice(),
+            b"5\r\nhelloXX0\r\n\r\n".as_slice(),
+            b"5\r\nabc".as_slice(),
+            b"nothex\r\n".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(
+                decode_chunked_body(bad).is_err(),
+                "malformed chunked input must return Err without panicking: {bad:?}"
+            );
+        }
     }
 }
