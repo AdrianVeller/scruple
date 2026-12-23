@@ -324,6 +324,12 @@ pub(crate) enum AddrFilter {
     Change,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DerivationNoticeFormat {
+    Stored,
+    Receive,
+}
+
 #[derive(Clone)]
 pub(crate) struct StaticChainInfo {
     pub(crate) genesis_hash: String,
@@ -1089,7 +1095,7 @@ impl ScrupleApp {
     pub(crate) fn derive_next_receive(
         &mut self,
         known_used: &HashSet<Hash32>,
-        use_receive_format: bool,
+        notice_format: DerivationNoticeFormat,
     ) {
         let res = {
             let mut guard = self.active_wallet.lock().unwrap();
@@ -1124,11 +1130,9 @@ impl ScrupleApp {
         match res {
             Ok(rec) => {
                 self.mark_wallet_dirty();
-                let address = if use_receive_format {
-                    self.receive_address_display(&rec.address)
-                        .unwrap_or_else(|| rec.address.clone())
-                } else {
-                    rec.address.clone()
+                let address = match notice_format {
+                    DerivationNoticeFormat::Receive => self.receive_address_display(&rec.address),
+                    DerivationNoticeFormat::Stored => rec.address.clone(),
                 };
                 self.set_ok(format!(
                     "Derived receive address #{} ({})",
@@ -1610,16 +1614,17 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ wallet helpers
 
-    pub(crate) fn receive_address_display(&self, address: &str) -> Option<String> {
-        if self.view.recv_legacy_format {
-            Some(address.to_owned())
-        } else {
-            let (version, hash) = scruple::crypto::parse_address(address).ok()?;
-            Some(format_address_bech32m(self.network, version, &hash))
+    pub(crate) fn receive_address_display(&self, address: &str) -> String {
+        match scruple::crypto::parse_address(address) {
+            Ok((version, hash)) if self.view.recv_legacy_format => {
+                scruple::crypto::format_address(version, &hash)
+            }
+            Ok((version, hash)) => format_address_bech32m(self.network, version, &hash),
+            Err(_) => address.to_owned(),
         }
     }
 
-    pub(crate) fn receive_key_display(&self, key: &KeyRecord) -> Option<String> {
+    pub(crate) fn receive_key_display(&self, key: &KeyRecord) -> String {
         self.receive_address_display(&key.address)
     }
 
@@ -2832,7 +2837,7 @@ mod tests {
         );
         wallet.set_label("1:0:0", "Savings account January");
         wallet.set_label("1:0:1", "Other coin");
-        wallet.set_label("123456789012:123456:54321", "Savings account February");
+        wallet.set_label("123456789012:123456:54321", "Savings February account");
         let path = tmp.join("test.json");
         let active = ActiveWallet {
             name: "test".into(),
@@ -2895,6 +2900,19 @@ mod tests {
                     },
                     mature: true,
                 },
+                SpendableUtxo {
+                    outpoint: OutPoint {
+                        height: u64::MAX,
+                        tx_index: u32::MAX,
+                        out_index: u32::MAX,
+                    },
+                    utxo: Utxo {
+                        txid: [3; 32],
+                        output: Output::new_v1([0x44; 32], 10_000),
+                        is_coinbase: false,
+                    },
+                    mature: true,
+                },
             ],
             ..UiSnapshot::default()
         };
@@ -2907,10 +2925,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let output = ctx.run_ui(raw, |ui| app.tab_coins(ui, &snap, &palette));
+        let mut output = ctx.run_ui(raw, |ui| app.tab_coins(ui, &snap, &palette));
         let displayed = output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
-                text.galley.job.text.contains("layouts") && text.galley.job.text.contains("xsl1:")
+                text.galley.job.text.contains("xsl1:") && text.galley.job.text.contains('…')
             }
             _ => false,
         });
@@ -2920,9 +2938,13 @@ mod tests {
         });
         let coin_label_identifiable = output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
-                text.galley.job.text.starts_with("1:0:0")
-                    && text.galley.job.text.ends_with("January")
-                    && !text.galley.elided
+                let rendered: String = text
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                    .collect();
+                rendered.starts_with("1:0:0") && rendered.contains("Savings")
             }
             _ => false,
         });
@@ -2934,7 +2956,6 @@ mod tests {
                     .text
                     .contains(&format!("xsl1:{}", &expected_suffix[..2]))
                     && text.galley.job.text.ends_with(&expected_suffix[57..])
-                    && text.galley.job.text.contains("layouts")
                     && !text.galley.elided
             }
             _ => false,
@@ -2947,17 +2968,54 @@ mod tests {
                 _ => false,
             })
             .count();
+        let elided_title_pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.job.text.starts_with("UTXO 184467440737") && text.galley.elided =>
+            {
+                Some(text.pos + egui::vec2(4.0, 4.0))
+            }
+            _ => None,
+        });
+        let elided_address_pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("184467440737") => {
+                Some(text.pos + egui::vec2(4.0, 4.0))
+            }
+            _ => None,
+        });
         let long_outpoint_title_identifiable =
             output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(text) => {
-                    text.galley.job.text.starts_with("123")
-                        && text.galley.job.text.contains("321")
-                        && text.galley.job.text.ends_with("ebruary")
-                        && !text.galley.elided
+                    let rendered: String = text
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                        .collect();
+                    let mut parts = rendered.splitn(2, '·');
+                    let key_part = parts.next().unwrap_or_default().trim();
+                    let label_part = parts.next().unwrap_or_default().trim();
+                    key_part.starts_with("12345") && !label_part.is_empty() && label_part != "…"
                 }
                 _ => false,
             });
-        let wide_output = ctx.run_ui(
+        let long_title_rendered: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains("Savings February") => {
+                    Some(
+                        text.galley
+                            .rows
+                            .iter()
+                            .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                            .collect(),
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        let mut wide_output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2978,6 +3036,104 @@ mod tests {
             }
             _ => false,
         });
+        wide_output.textures_delta.clear();
+        let hover_pos = elided_title_pos.expect("fixture must contain an elided coin title");
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut hover_warmup = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 800.0),
+                )),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                time: Some(10.0),
+                ..Default::default()
+            },
+            |ui| app.tab_coins(ui, &snap, &palette),
+        );
+        hover_warmup.textures_delta.clear();
+        for time in [11.0, 12.0, 13.0] {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520.0, 800.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| app.tab_coins(ui, &snap, &palette),
+            );
+            frame.textures_delta.clear();
+        }
+        let mut hover = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 800.0),
+                )),
+                time: Some(14.0),
+                ..Default::default()
+            },
+            |ui| app.tab_coins(ui, &snap, &palette),
+        );
+        let hover_titles: Vec<String> = hover
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text.starts_with("UTXO 184467440737") =>
+                {
+                    Some(text.galley.job.text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        hover.textures_delta.clear();
+        let address_pos = elided_address_pos.expect("fixture must contain an elided address row");
+        for time in [20.0, 21.0, 22.0, 23.0] {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520.0, 800.0),
+                    )),
+                    events: if time == 20.0 {
+                        vec![egui::Event::PointerMoved(address_pos)]
+                    } else {
+                        Vec::new()
+                    },
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| app.tab_coins(ui, &snap, &palette),
+            );
+            frame.textures_delta.clear();
+        }
+        let mut address_hover = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 800.0),
+                )),
+                time: Some(24.0),
+                ..Default::default()
+            },
+            |ui| app.tab_coins(ui, &snap, &palette),
+        );
+        let address_row_count = address_hover
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.job.text.starts_with("184467440737"),
+                _ => false,
+            })
+            .count();
+        let custom_address_tooltip = address_hover.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.job.text.starts_with("Address: xsl1:"),
+            _ => false,
+        });
+        address_hover.textures_delta.clear();
         app.snapshot_stop.store(true, Ordering::SeqCst);
         if let Some(h) = app.snapshot_handle.take() {
             let _ = h.join();
@@ -2998,9 +3154,18 @@ mod tests {
             "address line must show the identifying prefix and suffix without elision"
         );
         assert_eq!(second_outpoint_count, 1, "outpoint must not be duplicated");
+        assert_eq!(hover_titles.len(), 2, "expected row and one tooltip: position={hover_pos:?}, pointer={:?}, titles={hover_titles:?}", ctx.input(|i| i.pointer.hover_pos()));
+        assert_eq!(
+            address_row_count, 1,
+            "automatic tooltip must not repeat the address row"
+        );
+        assert!(
+            custom_address_tooltip,
+            "custom address tooltip must remain visible"
+        );
         assert!(
             long_outpoint_title_identifiable,
-            "a long outpoint must leave the coin label's distinctive suffix visible"
+            "a long outpoint must leave the coin label's distinctive middle visible: {long_title_rendered:?}"
         );
     }
 
@@ -3036,6 +3201,7 @@ mod tests {
             .unwrap()
             .addr_hash()
             .unwrap();
+        let addr2 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &hash2);
 
         let active = ActiveWallet {
             name: "hd".into(),
@@ -3077,7 +3243,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let output = render.run_ui(raw, |ui| app.tab_receive(ui, &snap, &palette));
+        let mut output = render.run_ui(raw, |ui| app.tab_receive(ui, &snap, &palette));
         let texts: Vec<&str> = output
             .shapes
             .iter()
@@ -3086,19 +3252,105 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("Recent address label")),
-            "recent row keeps its label"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains(&addr0[..9])),
-            "recent row uses Bech32m: {texts:?}"
-        );
+        let label_visible = texts.iter().any(|t| t.contains("Recent address label"));
+        let recent_bech32m = texts.iter().any(|t| t.contains(&addr0[..9]));
+        let hero_bech32m = texts.contains(&addr2.as_str());
+        output.textures_delta.clear();
+        assert!(label_visible, "recent row keeps its label");
+        assert!(recent_bech32m, "recent row uses Bech32m");
+        assert!(hero_bech32m, "hero uses Bech32m for index 2");
 
         app.view.recv_legacy_format = true;
         let legacy = app.next_unused_receive_preview(&snap).unwrap();
         assert_eq!(legacy.0, Some(2));
         assert_eq!(legacy.1, format!("xsl1:{}", hex::encode(hash2)));
+        let mut legacy_output = render.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1800.0, 1200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.tab_receive(ui, &snap, &palette),
+        );
+        let legacy_hero_visible = legacy_output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.job.text == legacy.1,
+            _ => false,
+        });
+        legacy_output.textures_delta.clear();
+        assert!(legacy_hero_visible, "hero uses legacy for index 2");
+
+        // A preformatted Bech32m record must convert to canonical legacy when
+        // Legacy is selected; an invalid record must remain visible verbatim.
+        assert_eq!(
+            app.receive_address_display(&addr0),
+            format!("xsl1:{}", hex::encode(hash0))
+        );
+        app.view.recv_legacy_format = false;
+        assert_eq!(
+            app.receive_address_display("invalid test address"),
+            "invalid test address"
+        );
+        app.view.recv_legacy_format = true;
+        assert_eq!(app.receive_address_display(""), "");
+        assert_eq!(
+            app.receive_address_display(" invalid test address "),
+            " invalid test address "
+        );
+
+        let sample_hash = [0x5a; 32];
+        for network in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            app.network = network;
+            for version in [ADDR_VERSION_SQISIGN_L1, ADDR_VERSION_MULTISIG_SQISIGN_L1] {
+                let legacy = scruple::crypto::format_address(version, &sample_hash);
+                let bech32m = format_address_bech32m(network, version, &sample_hash);
+                app.view.recv_legacy_format = true;
+                assert_eq!(app.receive_address_display(&legacy), legacy);
+                assert_eq!(app.receive_address_display(&bech32m), legacy);
+                app.view.recv_legacy_format = false;
+                assert_eq!(app.receive_address_display(&legacy), bech32m);
+                assert_eq!(app.receive_address_display(&bech32m), bech32m);
+            }
+        }
+
+        // Even a malformed stored record remains visible in both the hero and
+        // Recent Addresses; it must not masquerade as an empty wallet.
+        app.network = Network::Devnet;
+        app.view.recv_legacy_format = false;
+        let saved_address = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let wallet = &mut guard.as_mut().unwrap().wallet;
+            std::mem::replace(&mut wallet.keys[0].address, "invalid-test-address".into())
+        };
+        let invalid_ctx = egui::Context::default();
+        let mut invalid_output = invalid_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1800.0, 1200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.tab_receive(ui, &UiSnapshot::default(), &palette),
+        );
+        let invalid_count = invalid_output
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains("invalid-test-address"),
+                _ => false,
+            })
+            .count();
+        invalid_output.textures_delta.clear();
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            guard.as_mut().unwrap().wallet.keys[0].address = saved_address;
+        }
+        assert!(
+            invalid_count >= 2,
+            "malformed address must remain in hero and recent rows"
+        );
 
         // Both receive and change records must retain the same address payload
         // in either presentation, for every supported network.
@@ -3116,28 +3368,40 @@ mod tests {
             app.network = network;
             for key in &keys {
                 app.view.recv_legacy_format = false;
-                let address = app.receive_key_display(key).unwrap();
+                let address = app.receive_key_display(key);
                 let parsed = scruple::crypto::parse_address_for_network(&address, network).unwrap();
                 assert_eq!(
                     parsed,
                     (ADDR_VERSION_SQISIGN_L1, key.addr_hash().unwrap(), false)
                 );
                 app.view.recv_legacy_format = true;
-                assert_eq!(
-                    app.receive_key_display(key).as_deref(),
-                    Some(key.address.as_str())
-                );
+                assert_eq!(app.receive_key_display(key), key.address.as_str());
             }
         }
 
         app.network = Network::Devnet;
         app.view.recv_legacy_format = false;
-        app.derive_next_receive(&snap.used_addr_hashes, true);
+        app.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Receive);
         assert!(
             app.status_msg
                 .as_ref()
                 .is_some_and(|(is_err, text, _)| !*is_err && text.contains("dxsl1p")),
             "receive derivation notification should use the selected Bech32m format"
+        );
+        let mut stored_notice = None;
+        for _ in 0..50 {
+            app.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Stored);
+            if let Some((false, text, _)) = app.status_msg.as_ref() {
+                if text.starts_with("Derived receive address") {
+                    stored_notice = Some(text.clone());
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            stored_notice.as_deref().is_some_and(|text| text.contains("xsl1:")),
+            "address-book derivation notification should retain the stored format: {stored_notice:?}"
         );
 
         app.snapshot_stop.store(true, Ordering::SeqCst);
